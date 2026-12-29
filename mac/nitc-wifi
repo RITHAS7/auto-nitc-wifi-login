@@ -867,7 +867,7 @@ sub cmd_install {
     die "--portal-url must be an http(s) URL on a private address or nitc.ac.in.\n"
         unless host_allowed(url_host($config{PortalUrl}), { private => 1 });
 
-    print "\nNITC WiFi Auto Login\n\n";
+    print "\nEnter your NITC WiFi login when asked. The password stays hidden as you type.\n\n";
     my ($username, $password) = read_credentials();
     if (defined $username && ask("Keep the saved login for $username? [Y/n] ") =~ /^\s*n/i) {
         undef $username;
@@ -877,6 +877,7 @@ sub cmd_install {
         die "The username must not be empty.\n" if $username eq '';
         $password = ask('NITC password (hidden): ', 1);
         die "The password must not be empty.\n" if $password eq '';
+        print "Saving your login. If macOS asks for permission, allow it.\n";
         save_credentials($username, $password);
         print "Saved your login in the macOS Keychain.\n";
     }
@@ -885,6 +886,7 @@ sub cmd_install {
     my $device = wifi_device();
     my $joins = $device ne '' && network_saved($device, $config{Ssid});
     if ($device ne '' && !$joins) {
+        print "Adding $config{Ssid} to your saved networks...\n";
         run_cmd(undef, 'networksetup', '-addpreferredwirelessnetworkatindex', $device, $config{Ssid}, 0, 'OPEN');
         $joins = $config{AddedNetwork} = network_saved($device, $config{Ssid}) ? JSON::PP::true() : JSON::PP::false();
     }
@@ -895,8 +897,9 @@ sub cmd_install {
     File::Path::make_path($DIR, "$HOME_DIR/Library/LaunchAgents");
     write_json("$DIR/config.json", \%config);
     write_file($PLIST, plist_xml($config{PollMinutes}));
-    print "Checking the connection now...\n";
+    print "Checking the connection now (this can take a minute)...\n";
     cmd_run();
+    print "Starting the background check...\n";
     load_agent();
     print <<"DONE";
 

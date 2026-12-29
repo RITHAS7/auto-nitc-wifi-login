@@ -6,13 +6,14 @@ This is an unofficial project, not affiliated with NITC. Use it only with your o
 
 ## macOS
 
-Paste this into the Terminal app and press Return:
+1. Make sure you have internet: sign in to the portal in your browser once, or use a phone hotspot.
+2. Paste this into the Terminal app and press Return:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/install-mac.sh | bash
+curl -fsSL --connect-timeout 10 https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/install-mac.sh | bash
 ```
 
-It asks for your NITC username and password, then signs you in automatically from then on. It needs no administrator password, Homebrew or Python. You need internet access while installing (sign in to the portal in a browser once, or use a hotspot).
+It asks for your NITC username and password, then signs you in automatically from then on. It needs no administrator password, Homebrew or Python.
 
 | To | Run |
 | --- | --- |
@@ -31,6 +32,7 @@ To update, paste the install command again. From a clone, run `./install-mac.sh`
 
 **If it does not work**
 
+- *The install command prints nothing, or says the connection timed out:* there is no internet yet. Press Control+C, sign in to the portal in your browser and paste it again.
 - *It does not join the network:* join `MBH2_WiFi` once from the Wi-Fi menu and leave "Automatically join this network" on.
 - *Status says "... is not the NITC portal":* you are on another network, or your portal has a different address. For the second case, install with `--portal-url <address>`.
 - *`run` works but the background check does not:* look for an entry to allow in System Settings > Privacy & Security > Local Network.
