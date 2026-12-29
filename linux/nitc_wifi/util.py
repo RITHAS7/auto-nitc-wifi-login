@@ -41,7 +41,6 @@ class CommandResult:
     returncode: int
     stdout: str
     stderr: str
-    stdout_bytes: Optional[bytes] = None
 
     @property
     def ok(self) -> bool:
@@ -106,18 +105,12 @@ def run_command(
     env: Optional[Mapping[str, str]] = None,
     as_user: Optional[str] = None,
     cwd: Optional[str] = None,
-    binary: bool = False,
 ) -> CommandResult:
     """Run a command without a shell and return its result.
 
     Running as another user is only attempted when the current process is
     root and the requested user differs from the current one (the installer
     needs this to write the desktop keyring for the target user).
-
-    With binary=True, stdout is captured as raw bytes in stdout_bytes so
-    binary output (for example systemd-creds ciphertext) is never corrupted
-    by UTF-8 decoding.  The text stdout is still a lossless latin-1 view for
-    logging or backwards compatibility.
     """
     args = [str(a) for a in argv]
     run_env = None
@@ -143,36 +136,6 @@ def run_command(
         run_env = build_user_env(None)
 
     try:
-        if binary:
-            bin_kwargs = dict(kwargs)
-            if input_text is None:
-                proc = subprocess.run(
-                    args,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=timeout,
-                    env=run_env,
-                    cwd=cwd,
-                    **bin_kwargs,
-                )
-            else:
-                proc = subprocess.run(
-                    args,
-                    input=input_text.encode("utf-8"),
-                    capture_output=True,
-                    timeout=timeout,
-                    env=run_env,
-                    cwd=cwd,
-                    **bin_kwargs,
-                )
-            out_bytes = proc.stdout or b""
-            err_bytes = proc.stderr or b""
-            return CommandResult(
-                proc.returncode,
-                out_bytes.decode("latin-1"),
-                err_bytes.decode("utf-8", errors="replace"),
-                stdout_bytes=out_bytes,
-            )
         if input_text is None:
             proc = subprocess.run(
                 args,
@@ -201,11 +164,11 @@ def run_command(
             )
         return CommandResult(proc.returncode, proc.stdout or "", proc.stderr or "")
     except FileNotFoundError:
-        return CommandResult(127, "", f"Command not found: {args[0] if args else ''}", b"")
+        return CommandResult(127, "", f"Command not found: {args[0] if args else ''}")
     except subprocess.TimeoutExpired:
-        return CommandResult(124, "", "Command timed out.", b"")
+        return CommandResult(124, "", "Command timed out.")
     except Exception as exc:  # pragma: no cover - defensive
-        return CommandResult(1, "", str(exc), b"")
+        return CommandResult(1, "", str(exc))
 
 
 def command_exists(name: str, env: Optional[Mapping[str, str]] = None) -> bool:
@@ -284,34 +247,6 @@ def atomic_write(path: Path | str, content: str, mode: Optional[int] = None) -> 
     fd, tmp_name = tempfile.mkstemp(prefix="." + target.name + ".", dir=str(target.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                pass
-        if mode is not None:
-            os.chmod(tmp_name, mode)
-        os.replace(tmp_name, target)
-        if mode is not None:
-            try:
-                os.chmod(target, mode)
-            except OSError:
-                pass
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def atomic_write_bytes(path: Path | str, content: bytes, mode: Optional[int] = None) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix="." + target.name + ".", dir=str(target.parent))
-    try:
-        with os.fdopen(fd, "wb") as handle:
             handle.write(content)
             handle.flush()
             try:

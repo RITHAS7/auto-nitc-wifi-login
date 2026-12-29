@@ -158,6 +158,7 @@ try {
     $configFound = Test-Path -LiteralPath $configPath -PathType Leaf
     $profileToDelete = $null
     $legacyProfileName = $false
+    $legacyElevated = $false
     $profileNameFromConfig = ''
     $ssid = 'MBH2_WiFi'
     if ($configFound) {
@@ -170,6 +171,12 @@ try {
             if ($null -ne $cfg) { $profileProp = $cfg.PSObject.Properties['ProfileName'] }
             if (($null -ne $profileProp) -and ($null -ne $profileProp.Value) -and (-not [string]::IsNullOrWhiteSpace([string]$profileProp.Value))) {
                 $profileNameFromConfig = ([string]$profileProp.Value).Trim()
+            }
+            $activeProp = $null
+            if ($null -ne $cfg) { $activeProp = $cfg.PSObject.Properties['ActiveConnect'] }
+            if (($null -ne $activeProp) -and ($null -ne $activeProp.Value)) {
+                if (($activeProp.Value -is [bool]) -and $activeProp.Value) { $legacyElevated = $true }
+                elseif ([string]$activeProp.Value -ieq 'true') { $legacyElevated = $true }
             }
         } catch {
             Write-Host ("Warning: could not read the saved configuration (" + ($_.Exception.Message -replace '\s+', ' ') + "). Using the default SSID.") -ForegroundColor Yellow
@@ -234,12 +241,18 @@ try {
     $taskResult = Remove-NitcWifiTask -TaskName $taskName
     if ($taskResult.State -eq 'Removed') {
         Write-Host ("Removed scheduled task '" + $taskName + "'.")
+        if ($legacyElevated) {
+            Write-Host 'Removed legacy elevated task settings from an earlier version.' -ForegroundColor Yellow
+        }
     } elseif ($taskResult.State -eq 'Absent') {
         Write-Host ("Scheduled task '" + $taskName + "' was not found (already removed).")
+        if ($legacyElevated) {
+            Write-Host 'Removed legacy elevated task settings from an earlier version.' -ForegroundColor Yellow
+        }
     } else {
         $hadFailure = $true
         Write-Host ("Warning: could not remove scheduled task '" + $taskName + "': " + $taskResult.Message) -ForegroundColor Yellow
-        Write-Host '  If the task was created from an elevated prompt, run the uninstaller as administrator.' -ForegroundColor Yellow
+        Write-Host '  If the task was created by a legacy elevated installation, run the uninstaller as administrator.' -ForegroundColor Yellow
     }
 
     if ($taskResult.State -eq 'Failed') {

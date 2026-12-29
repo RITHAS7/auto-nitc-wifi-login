@@ -6,9 +6,9 @@ portal session expires.
 
 This repository contains native implementations for Windows, Linux, and macOS:
 
-- **Windows:** PowerShell 5.1 app with DPAPI credentials and a Scheduled Task.
-- **Linux:** Python 3 stdlib app with systemd services/timers, using libsecret
-  in Standard mode or `systemd-creds` in Full mode.
+- **Windows:** PowerShell 5.1 app with DPAPI credentials and a per-user Scheduled Task.
+- **Linux:** Python 3 stdlib app with systemd user services/timers and libsecret
+  keyring credentials.
 - **macOS:** self-contained Perl app with a per-user LaunchAgent and Keychain
   credentials, installed without sudo.
 
@@ -17,11 +17,10 @@ only with your own NITC account and in line with NITC's network policy. Released
 under the MIT License (see `LICENSE`).
 
 > **Platform status:** the Linux and macOS implementations are covered by
-> automated tests and local mock captive portals, but real Wi-Fi switching,
-> system services/hooks/LaunchAgents, and the live campus portal have not yet
-> been verified on campus hardware by this project. See
-> [`linux/README.md`](linux/README.md) and [`mac/README.md`](mac/README.md) for
-> details and known limitations.
+> automated tests and local mock captive portals, but real Wi-Fi, system
+> services/LaunchAgents, and the live campus portal have not yet been verified on
+> campus hardware by this project. See [`linux/README.md`](linux/README.md) and
+> [`mac/README.md`](mac/README.md) for details and known limitations.
 
 ## Repository layout
 
@@ -46,7 +45,6 @@ under the MIT License (see `LICENSE`).
 |   |-- uninstall.sh
 |   |-- nitc_wifi/
 |   |-- systemd/
-|   |-- hooks/
 |   `-- tests/
 `-- mac/                   # macOS implementation and macOS guide
     |-- README.md
@@ -65,13 +63,12 @@ command.
 | --- | --- | --- | --- |
 | System | Windows 10/11, Windows PowerShell 5.1 | systemd-based distro (Ubuntu 24.04 reference) | macOS with built-in Perl/curl |
 | Code | PowerShell + `wscript.exe` hidden launcher | Python 3 standard library | One self-contained Perl script |
-| Standard mode | Normal user, saved Wi-Fi profile, per-user Scheduled Task | Desktop user systemd user service/timer, libsecret keyring | Single per-user mode: LaunchAgent, no sudo |
-| Full mode | Elevated install, active Wi-Fi switching, highest-privilege task | Root systemd service/timer + network hook, active switching, `systemd-creds` | Not provided; relies on macOS saved Wi-Fi auto-join |
-| Credentials | Windows DPAPI (`%LOCALAPPDATA%\NitcWifi\credentials.dat`) | Standard: libsecret via `secret-tool`; Full: `systemd-creds` file | Login Keychain item (`security`) |
+| Background checks | Current user, per-user Scheduled Task | Desktop user systemd user service/timer | Current user LaunchAgent, no sudo |
+| Credentials | Windows DPAPI (`%LOCALAPPDATA%\NitcWifi\credentials.dat`) | libsecret via `secret-tool` | Login Keychain item (`security`) |
 | Backend | `netsh` Wi-Fi profiles | NetworkManager (`nmcli`), then `wpa_supplicant` (`wpa_cli`), then `iwd` (`iwctl`) | `networksetup`/`ipconfig`, with curl bound to the Wi-Fi adapter |
 | Default poll | 2 minutes | 2 minutes | 30 seconds |
-| Extras | Full-mode active connect | Full-mode active switching and network-up hooks | Portal TLS certificate pinning; FortiGate login support |
-| Full guide | [`windows/README.md`](windows/README.md) | [`linux/README.md`](linux/README.md) | [`mac/README.md`](mac/README.md) |
+| Extras | Automatic Wi-Fi profile creation/priority via `netsh` | Automatic Wi-Fi profile creation for the detected backend | Portal TLS certificate pinning; FortiGate login support |
+| Guide | [`windows/README.md`](windows/README.md) | [`linux/README.md`](linux/README.md) | [`mac/README.md`](mac/README.md) |
 
 ## Quick start: Windows
 
@@ -82,10 +79,9 @@ cd windows
 .\install.cmd
 ```
 
-- **Standard mode (recommended):** double-click `windows\install.cmd` or run
-  `.\install.cmd` normally. No administrator rights are needed.
-- **Full mode (optional, active Wi-Fi switching):** right-click
-  `windows\install.cmd` and choose **Run as administrator**.
+- Double-click `windows\install.cmd` or run `.\install.cmd` normally. No
+  administrator rights are needed, and the task is always registered to run as
+  the current user with a limited (non-elevated) token.
 - The installer prompts for your NITC username and password. The password is
   stored with Windows DPAPI for your Windows user; it is never written to
   config or logs.
@@ -106,16 +102,16 @@ cd linux
 sudo ./install.sh
 ```
 
-- **Standard mode (default):** run once as root from a terminal inside your
-  desktop session. It creates a user systemd service/timer and stores the
-  password in your desktop keyring via `secret-tool` (`libsecret-tools`).
-- **Full mode:** run `sudo ./install.sh --mode full`. It installs a root systemd
-  service/timer and network-up hooks, stores credentials with `systemd-creds`,
-  and can actively switch to the configured SSID when visible.
-- Check status with `nitc-wifi status` (or `sudo nitc-wifi status --mode full`).
-- Run a check manually with `nitc-wifi run --mode standard` or
-  `sudo nitc-wifi run --mode full`.
+- Run once as root from a terminal inside your desktop session. It creates a
+  per-user systemd service/timer (running as your desktop user, not root) and
+  stores the password in your desktop keyring via `secret-tool`
+  (`libsecret-tools`).
+- Check status with `nitc-wifi status`.
+- Run a check manually with `nitc-wifi run`.
 - Uninstall with `sudo ./uninstall.sh` from the `linux` folder.
+- If an installation from an earlier version left system-wide units or other
+  legacy files behind, the installer removes them automatically and prints a
+  note.
 
 See [`linux/README.md`](linux/README.md) for backend detection, options,
 installed paths, logs, testing, and hardware caveats.
@@ -157,6 +153,8 @@ All implementations:
 
 - Check connection/login periodically and at login/boot, plus network-change
   triggers where the platform supports them.
+- Use the saved Wi-Fi auto-connect profile and never switch or disconnect other
+  wireless networks.
 - Handle generic HTML login forms, cookies, meta/JavaScript redirects, terms
   interstitials, Sophos portals, and a pfSense direct-POST fallback. The macOS
   version also handles FortiGate ("Campus Networking Centre") portals.
@@ -201,7 +199,8 @@ platform's `tests/` folder.
   or logs; `.gitignore` excludes them.
 - The default campus portal and configured portal use plain HTTP on the local
   network; credentials are protected at rest, not from malware running as your
-  user or from the local network. Prefer Standard/user mode unless you need
-  active Wi-Fi switching; Full mode on Windows/Linux runs with elevated/root
-  privileges.
+  user or from the local network.
+- Background checks always run as your normal logged-in user. On Linux the
+  installer uses `sudo` only to install/update/uninstall system files and the
+  user service/timer; the timer itself runs as your desktop user.
 - The software is provided "as is", without warranty of any kind; see `LICENSE`.

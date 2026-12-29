@@ -434,29 +434,6 @@ class CommandTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.stdout, "secret input\n")
 
-    def test_run_command_binary_preserves_raw_stdout_and_input(self):
-        result = util.run_command(
-            [
-                sys.executable,
-                "-c",
-                "import sys; data=sys.stdin.buffer.read(); sys.stdout.buffer.write(b'\\xff\\x00\\xfe'+data)",
-            ],
-            input_text="payload",
-            binary=True,
-            timeout=10,
-        )
-        self.assertTrue(result.ok)
-        self.assertEqual(result.stdout_bytes, b"\xff\x00\xfepayload")
-        self.assertEqual(result.stdout, result.stdout_bytes.decode("latin-1"))
-
-    def test_atomic_write_bytes_and_mode(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "blob.bin"
-            util.atomic_write_bytes(target, b"\x00\xffraw", mode=0o600)
-            self.assertEqual(target.read_bytes(), b"\x00\xffraw")
-            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
-            self.assertEqual(list(Path(tmp).iterdir()), [target])
-
     def test_run_command_missing_executable(self):
         result = util.run_command(["definitely-not-a-real-command-xyz"], timeout=5)
         self.assertEqual(result.returncode, 127)

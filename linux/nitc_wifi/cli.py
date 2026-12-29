@@ -22,21 +22,7 @@ from .runner import run
 from .util import read_state
 
 
-def _mode_or_config_mode(value: Optional[str]) -> str:
-    if value in ("standard", "full"):
-        return value
-    cpath = config_path()
-    try:
-        cfg = load_config(cpath)
-        mode = str(cfg.get("Mode") or "").strip().lower()
-        if mode in ("standard", "full"):
-            return mode
-    except Exception:
-        pass
-    return "standard"
-
-
-def _status_payload(mode: str, config_path_value: Path) -> tuple[int, dict]:
+def _status_payload(config_path_value: Path) -> tuple[int, dict]:
     payload: dict = {
         "Installed": False,
         "ConfigFile": str(config_path_value),
@@ -48,28 +34,17 @@ def _status_payload(mode: str, config_path_value: Path) -> tuple[int, dict]:
     except ConfigError as exc:
         payload["Error"] = str(exc)
         return 1, payload
-    configured_mode = str(cfg.get("Mode") or "standard")
-    effective_mode = mode if mode in ("standard", "full") else configured_mode
-    paths = get_runtime_paths(effective_mode, config=cfg)
+    paths = get_runtime_paths(config=cfg)
     state = read_state(paths.state_path)
-    if effective_mode == "full":
-        credentials = (
-            f"systemd-creds file present ({paths.cred_path})"
-            if paths.cred_path.exists()
-            else f"missing ({paths.cred_path})"
-        )
-    else:
-        username = str(cfg.get("Username") or "")
-        credentials = (
-            f"desktop keyring (service nitc-wifi, username {username})"
-            if username
-            else "not configured"
-        )
+    username = str(cfg.get("Username") or "")
+    credentials = (
+        f"desktop keyring (service nitc-wifi, username {username})"
+        if username
+        else "not configured"
+    )
     payload.update(
         {
             "Installed": True,
-            "Mode": effective_mode,
-            "ConfiguredMode": configured_mode,
             "Ssid": cfg.get("Ssid", ""),
             "ProfileName": cfg.get("ProfileName", ""),
             "Backend": cfg.get("Backend", ""),
@@ -78,13 +53,11 @@ def _status_payload(mode: str, config_path_value: Path) -> tuple[int, dict]:
             "ProbeUrl": cfg.get("ProbeUrl", ""),
             "ProbeIpUrl": cfg.get("ProbeIpUrl", ""),
             "PollMinutes": cfg.get("PollMinutes"),
-            "ActiveConnect": bool(cfg.get("ActiveConnect")),
             "Username": cfg.get("Username", ""),
             "TargetUser": cfg.get("TargetUser", ""),
             "StateDir": str(paths.state_dir),
             "StatePath": str(paths.state_path),
             "LogPath": str(paths.log_path),
-            "CredentialPath": str(paths.cred_path) if effective_mode == "full" else None,
             "Credentials": credentials,
             "InstalledAt": cfg.get("InstalledAt", ""),
             "LastStatus": state.get("LastStatus"),
@@ -111,14 +84,12 @@ def _print_status(payload: dict) -> None:
         return
     print("NITC WiFi Auto Login status")
     print("=" * 42)
-    print(f"  Mode              : {payload['Mode']}")
     print(f"  Configured SSID   : {payload['Ssid']}")
     print(f"  Wi-Fi profile     : {payload['ProfileName']} ({payload['Backend'] or 'unknown backend'})")
     if payload.get("Interface"):
         print(f"  Interface         : {payload['Interface']}")
     print(f"  Portal URL        : {payload['PortalUrl']}")
     print(f"  Poll interval     : {payload['PollMinutes']} minute(s)")
-    print(f"  Active connect    : {'enabled' if payload['ActiveConnect'] else 'disabled'}")
     print(f"  NITC username     : {payload['Username'] or '(not set)'}")
     if payload.get("TargetUser"):
         print(f"  Target user       : {payload['TargetUser']}")
@@ -146,14 +117,12 @@ def _print_status(payload: dict) -> None:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    mode = args.mode if args.mode in ("standard", "full") else None
-    return run(mode)
+    return run()
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
     cpath = config_path()
-    mode = args.mode or ""
-    code, payload = _status_payload(mode, cpath)
+    code, payload = _status_payload(cpath)
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
@@ -182,13 +151,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
     denied = _require_root("install")
     if denied is not None:
         return denied
-    mode = args.mode
-    if not mode:
-        # Re-running the installer without --mode keeps the existing mode.
-        existing_mode = _mode_or_config_mode(None)
-        mode = existing_mode
     opts = InstallOptions(
-        mode=mode,
         user=args.user,
         ssid=args.ssid,
         portal_url=args.portal_url,
@@ -223,22 +186,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     p_run = sub.add_parser("run", help="check connection and sign in once")
-    p_run.add_argument("--mode", choices=("standard", "full"), default=None)
     p_run.set_defaults(func=_cmd_run)
 
     p_status = sub.add_parser("status", help="show configuration and last run status")
-    p_status.add_argument("--mode", choices=("standard", "full"), default=None)
     p_status.add_argument("--json", action="store_true", help="print JSON")
     p_status.set_defaults(func=_cmd_status)
 
     p_install = sub.add_parser("install", help="install or update the installation")
-    p_install.add_argument(
-        "--mode",
-        choices=("standard", "full"),
-        default=None,
-        help="standard (user service + keyring) or full (root service + systemd-creds)",
-    )
-    p_install.add_argument("--user", default=None, help="Standard mode desktop user")
+    p_install.add_argument("--user", default=None, help="desktop user")
     p_install.add_argument("--ssid", default=None)
     p_install.add_argument("--profile-name", default=None)
     p_install.add_argument("--portal-url", default=None)
@@ -258,7 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument(
         "--keep-credentials",
         action="store_true",
-        help="keep saved credentials even when switching modes",
+        help="keep existing saved credentials",
     )
     p_install.add_argument(
         "--skip-start",
@@ -268,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.set_defaults(func=_cmd_install)
 
     p_uninstall = sub.add_parser("uninstall", help="remove the installation")
-    p_uninstall.add_argument("--user", default=None, help="Standard mode desktop user")
+    p_uninstall.add_argument("--user", default=None, help="desktop user")
     p_uninstall.set_defaults(func=_cmd_uninstall)
 
     return parser

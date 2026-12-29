@@ -8,6 +8,7 @@ tested against a temporary root directory without touching the host.
 from __future__ import annotations
 
 import getpass
+import json
 import os
 import pwd
 import shutil
@@ -39,7 +40,6 @@ from .credentials import (
     clear_standard_password,
     load_credentials,
     remove_credentials,
-    store_full_credentials,
     store_standard_password,
 )
 from .util import (
@@ -47,7 +47,6 @@ from .util import (
     DEFAULT_PROBE_URL,
     CommandResult,
     atomic_write,
-    build_user_env,
     command_exists,
     current_username,
     is_valid_http_url,
@@ -62,7 +61,7 @@ NO_BACKEND_MESSAGE = (
     "No supported Wi-Fi backend found. Install and enable NetworkManager "
     "(nmcli), wpa_supplicant (wpa_cli), or iwd (iwctl)."
 )
-HOOK_MARKER = "Managed by nitc-wifi"
+LEGACY_HOOK_MARKER = "Managed by nitc-wifi"
 LAUNCHER_MARKER = "# Managed by nitc-wifi"
 
 
@@ -98,10 +97,6 @@ class InstallPaths:
         return self.config_dir / "config.json"
 
     @property
-    def full_cred_path(self) -> Path:
-        return self.path("/etc/credstore.encrypted/nitc-wifi.cred")
-
-    @property
     def systemd_system_dir(self) -> Path:
         return self.path("/etc/systemd/system")
 
@@ -110,7 +105,11 @@ class InstallPaths:
         return self.path("/etc/systemd/user")
 
     @property
-    def full_state_dir(self) -> Path:
+    def legacy_cred_path(self) -> Path:
+        return self.path("/etc/credstore.encrypted/nitc-wifi.cred")
+
+    @property
+    def legacy_state_dir(self) -> Path:
         return self.path("/var/lib/nitc-wifi")
 
     @property
@@ -154,7 +153,6 @@ class InstallPaths:
 
 @dataclass
 class InstallOptions:
-    mode: str = "standard"
     user: Optional[str] = None
     ssid: Optional[str] = None
     portal_url: Optional[str] = None
@@ -177,15 +175,9 @@ def _templates_dir(paths: InstallPaths) -> Path:
     return paths.source_root
 
 
-def render_units(paths: InstallPaths, mode: str, poll_minutes: int) -> tuple[str, str]:
+def render_units(paths: InstallPaths, poll_minutes: int) -> tuple[str, str]:
     templates = _templates_dir(paths)
-    if mode == "full":
-        service_name = "nitc-wifi.system.service.in"
-        trigger = "OnBootSec=30s"
-    else:
-        service_name = "nitc-wifi.user.service.in"
-        trigger = "OnStartupSec=15s"
-    service = (templates / "systemd" / service_name).read_text(encoding="utf-8")
+    service = (templates / "systemd" / "nitc-wifi.user.service.in").read_text(encoding="utf-8")
     timer = (templates / "systemd" / "nitc-wifi.timer.in").read_text(encoding="utf-8")
     service = (
         service.replace("@CONFIG_PATH@", str(paths.config_path))
@@ -193,17 +185,14 @@ def render_units(paths: InstallPaths, mode: str, poll_minutes: int) -> tuple[str
     )
     timer = (
         timer.replace("@POLL_MINUTES@", str(poll_minutes))
-        .replace("@TIMER_TRIGGER@", trigger)
+        .replace("@TIMER_TRIGGER@", "OnStartupSec=15s")
     )
     return service, timer
 
 
-def write_units(paths: InstallPaths, mode: str, poll_minutes: int) -> list[Path]:
-    service, timer = render_units(paths, mode, poll_minutes)
-    if mode == "full":
-        target_dir = paths.systemd_system_dir
-    else:
-        target_dir = paths.systemd_user_dir
+def write_units(paths: InstallPaths, poll_minutes: int) -> list[Path]:
+    service, timer = render_units(paths, poll_minutes)
+    target_dir = paths.systemd_user_dir
     target_dir.mkdir(parents=True, exist_ok=True)
     service_path = target_dir / "nitc-wifi.service"
     timer_path = target_dir / "nitc-wifi.timer"
@@ -212,14 +201,10 @@ def write_units(paths: InstallPaths, mode: str, poll_minutes: int) -> list[Path]
     return [service_path, timer_path]
 
 
-def remove_unit_files(paths: InstallPaths, mode: str) -> list[Path]:
-    if mode == "full":
-        target_dir = paths.systemd_system_dir
-    else:
-        target_dir = paths.systemd_user_dir
+def remove_unit_files(paths: InstallPaths) -> list[Path]:
     removed: list[Path] = []
     for name in ("nitc-wifi.service", "nitc-wifi.timer"):
-        candidate = target_dir / name
+        candidate = paths.systemd_user_dir / name
         try:
             if candidate.exists() or candidate.is_symlink():
                 candidate.unlink()
@@ -245,13 +230,18 @@ def install_app_files(paths: InstallPaths) -> list[Path]:
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
     )
     # Copy templates too so an installed copy can be inspected or reinstalled.
-    for name in ("systemd", "hooks"):
-        src = paths.source_root / name
-        dst = paths.install_dir / name
-        if src.exists():
-            if dst.exists():
-                shutil.rmtree(dst)
-            shutil.copytree(src, dst)
+    src = paths.source_root / "systemd"
+    dst = paths.install_dir / "systemd"
+    if src.exists():
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst)
+    obsolete_hooks = paths.install_dir / "hooks"
+    if obsolete_hooks.exists():
+        try:
+            shutil.rmtree(obsolete_hooks)
+        except OSError:
+            pass
     launcher = (
         "#!/bin/sh\n"
         f"{LAUNCHER_MARKER}\n"
@@ -280,58 +270,154 @@ def remove_app_files(paths: InstallPaths) -> None:
         pass
 
 
-def _hook_paths(paths: InstallPaths) -> dict[str, tuple[Path, str]]:
-    return {
-        "nm": (paths.nm_dispatch_dir / "90-nitc-wifi", "90-nitc-wifi-nm"),
-        "ifup": (paths.ifup_dir / "nitc-wifi", "if-up-nitc-wifi"),
-        "networkd": (paths.networkd_dir / "90-nitc-wifi", "90-nitc-wifi-networkd"),
-    }
+def _legacy_hook_paths(paths: InstallPaths) -> list[Path]:
+    return [
+        paths.nm_dispatch_dir / "90-nitc-wifi",
+        paths.ifup_dir / "nitc-wifi",
+        paths.networkd_dir / "90-nitc-wifi",
+    ]
 
 
-def install_hooks(paths: InstallPaths, backend_name: str) -> list[Path]:
-    remove_hooks(paths)
-    specs = _hook_paths(paths)
-    templates = _templates_dir(paths) / "hooks"
-    wanted: list[str] = []
-    if backend_name == "nmcli":
-        wanted = ["nm"]
-    elif backend_name == "wpa_cli":
-        wanted = ["ifup"]
-        if paths.networkd_parent.exists():
-            wanted.append("networkd")
-    elif backend_name == "iwctl":
-        wanted = ["networkd"]
-        if paths.ifup_dir.exists():
-            wanted.append("ifup")
-    else:
-        wanted = ["ifup", "networkd"]
-    installed: list[Path] = []
-    for key in wanted:
-        target, template_name = specs[key]
-        template = templates / template_name
-        if not template.exists():
-            continue
-        content = template.read_text(encoding="utf-8")
-        if HOOK_MARKER not in content:
-            content = "#!/bin/sh\n# " + HOOK_MARKER + "\n" + content
-        target.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(target, content, mode=0o755)
-        installed.append(target)
-    return installed
+def _is_managed_hook(path: Path) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return LEGACY_HOOK_MARKER in content
 
 
-def remove_hooks(paths: InstallPaths) -> list[Path]:
+def remove_legacy_hooks(paths: InstallPaths) -> list[Path]:
     removed: list[Path] = []
-    for target, _template in _hook_paths(paths).values():
+    for target in _legacy_hook_paths(paths):
+        if not _is_managed_hook(target):
+            continue
         try:
-            if target.exists():
-                content = target.read_text(encoding="utf-8", errors="replace")
-                if HOOK_MARKER in content:
-                    target.unlink()
-                    removed.append(target)
+            target.unlink()
+            removed.append(target)
         except OSError:
             pass
     return removed
+
+
+def _read_raw_config(path: Path) -> Optional[dict]:
+    try:
+        if not path.exists():
+            return None
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _raw_looks_legacy(raw: Optional[dict]) -> bool:
+    if not raw:
+        return False
+    mode = str(raw.get("Mode") or "").strip().lower()
+    if mode == "full":
+        return True
+    active = raw.get("ActiveConnect")
+    if active is True:
+        return True
+    if isinstance(active, str) and active.strip().lower() in ("true", "1", "yes", "on"):
+        return True
+    return False
+
+
+def _has_legacy_artifacts(paths: InstallPaths) -> bool:
+    for name in ("nitc-wifi.service", "nitc-wifi.timer"):
+        candidate = paths.systemd_system_dir / name
+        if candidate.exists() or candidate.is_symlink():
+            return True
+    for sub in ("timers.target.wants", "default.target.wants", "multi-user.target.wants"):
+        link = paths.systemd_system_dir / sub / "nitc-wifi.timer"
+        if link.exists() or link.is_symlink():
+            return True
+    if paths.legacy_cred_path.exists() or paths.legacy_state_dir.exists():
+        return True
+    return any(_is_managed_hook(target) for target in _legacy_hook_paths(paths))
+
+
+def cleanup_legacy_install(
+    paths: InstallPaths,
+    *,
+    was_elevated: bool = False,
+    runner: Callable[..., CommandResult] = run_command,
+    out: Callable[[str], None] = print,
+    remove_state: bool = True,
+) -> bool:
+    system_units_present = any(
+        (paths.systemd_system_dir / name).exists()
+        or (paths.systemd_system_dir / name).is_symlink()
+        for name in ("nitc-wifi.service", "nitc-wifi.timer")
+    )
+    links_present = any(
+        (paths.systemd_system_dir / sub / "nitc-wifi.timer").exists()
+        or (paths.systemd_system_dir / sub / "nitc-wifi.timer").is_symlink()
+        for sub in ("timers.target.wants", "default.target.wants", "multi-user.target.wants")
+    )
+    artifacts_present = (
+        system_units_present
+        or links_present
+        or paths.legacy_cred_path.exists()
+        or paths.legacy_state_dir.exists()
+        or any(_is_managed_hook(target) for target in _legacy_hook_paths(paths))
+    )
+    removed_any = False
+
+    if was_elevated or system_units_present or links_present:
+        for args in (
+            ["disable", "--now", "nitc-wifi.timer"],
+            ["stop", "nitc-wifi.service"],
+        ):
+            try:
+                runner(["systemctl"] + args, timeout=30)
+            except Exception:
+                pass
+
+    for name in ("nitc-wifi.service", "nitc-wifi.timer"):
+        candidate = paths.systemd_system_dir / name
+        try:
+            if candidate.exists() or candidate.is_symlink():
+                candidate.unlink()
+                removed_any = True
+        except OSError:
+            pass
+    for sub in ("timers.target.wants", "default.target.wants", "multi-user.target.wants"):
+        link = paths.systemd_system_dir / sub / "nitc-wifi.timer"
+        try:
+            if link.exists() or link.is_symlink():
+                link.unlink()
+                removed_any = True
+        except OSError:
+            pass
+    if was_elevated or system_units_present or links_present:
+        try:
+            runner(["systemctl", "daemon-reload"], timeout=30)
+        except Exception:
+            pass
+
+    if remove_legacy_hooks(paths):
+        removed_any = True
+    try:
+        if paths.legacy_cred_path.exists():
+            paths.legacy_cred_path.unlink()
+            removed_any = True
+    except OSError:
+        pass
+    if remove_state:
+        try:
+            if paths.legacy_state_dir.exists():
+                shutil.rmtree(paths.legacy_state_dir)
+                removed_any = True
+        except OSError:
+            pass
+
+    if removed_any or artifacts_present or was_elevated:
+        out("Removed legacy elevated installation artifacts from an earlier version.")
+        return True
+    return False
 
 
 def _bus_available(username: str) -> bool:
@@ -348,7 +434,6 @@ def _systemctl(args: list[str], runner: Callable[..., CommandResult], as_user: O
 
 def enable_units(
     paths: InstallPaths,
-    mode: str,
     target_user: Optional[str],
     *,
     skip_start: bool,
@@ -357,139 +442,90 @@ def enable_units(
 ) -> None:
     if not command_exists("systemctl"):
         raise InstallError("systemctl was not found; systemd is required.")
-    if mode == "full":
-        reload_res = _systemctl(["daemon-reload"], runner)
-        if not reload_res.ok:
-            raise InstallError("systemctl daemon-reload failed: " + redact_text(reload_res.output))
-        enable_res = _systemctl(["enable", "nitc-wifi.timer"], runner)
-        if not enable_res.ok:
-            raise InstallError("systemctl enable nitc-wifi.timer failed: " + redact_text(enable_res.output))
-        if not skip_start:
-            start_res = _systemctl(["restart", "nitc-wifi.timer"], runner)
-            if not start_res.ok:
-                raise InstallError("systemctl restart nitc-wifi.timer failed: " + redact_text(start_res.output))
-    else:
-        if not target_user:
-            raise InstallError("Standard mode requires a target user.")
-        did_user = False
-        if _bus_available(target_user):
-            reload_res = runner(
-                ["systemctl", "--user", "daemon-reload"],
+    if not target_user:
+        raise InstallError("A target Linux user is required to enable the user timer.")
+    did_user = False
+    if _bus_available(target_user):
+        reload_res = runner(
+            ["systemctl", "--user", "daemon-reload"],
+            timeout=30,
+            as_user=target_user,
+        )
+        if reload_res.ok:
+            enable_res = runner(
+                ["systemctl", "--user", "enable", "nitc-wifi.timer"],
                 timeout=30,
                 as_user=target_user,
             )
-            if reload_res.ok:
-                enable_res = runner(
-                    ["systemctl", "--user", "enable", "nitc-wifi.timer"],
-                    timeout=30,
-                    as_user=target_user,
-                )
-                if enable_res.ok:
-                    if not skip_start:
-                        start_res = runner(
-                            ["systemctl", "--user", "restart", "nitc-wifi.timer"],
-                            timeout=30,
-                            as_user=target_user,
-                        )
-                        did_user = start_res.ok
-                    else:
-                        did_user = True
-        if not did_user:
-            wants_dir = paths.user_systemd_wants_dir(target_user)
-            wants_dir.mkdir(parents=True, exist_ok=True)
-            link = wants_dir / "nitc-wifi.timer"
-            target = paths.systemd_user_dir / "nitc-wifi.timer"
-            try:
-                if link.is_symlink() or link.exists():
-                    link.unlink()
-                link.symlink_to(target)
-            except OSError as exc:
-                raise InstallError(f"could not enable the user timer: {exc}") from exc
-            if not skip_start:
-                out(
-                    "Note: the user systemd manager is not reachable right now; "
-                    "the timer will start automatically at the next login."
-                )
+            if enable_res.ok:
+                if not skip_start:
+                    start_res = runner(
+                        ["systemctl", "--user", "restart", "nitc-wifi.timer"],
+                        timeout=30,
+                        as_user=target_user,
+                    )
+                    did_user = start_res.ok
+                else:
+                    did_user = True
+    if not did_user:
+        wants_dir = paths.user_systemd_wants_dir(target_user)
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        link = wants_dir / "nitc-wifi.timer"
+        target = paths.systemd_user_dir / "nitc-wifi.timer"
+        try:
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            link.symlink_to(target)
+        except OSError as exc:
+            raise InstallError(f"could not enable the user timer: {exc}") from exc
+        if not skip_start:
+            out(
+                "Note: the user systemd manager is not reachable right now; "
+                "the timer will start automatically at the next login."
+            )
 
 
-def _disable_mode_units(
+def disable_user_units(
     paths: InstallPaths,
-    mode: str,
     target_user: Optional[str],
     runner: Callable[..., CommandResult],
 ) -> None:
-    if mode == "full":
+    if target_user and _bus_available(target_user):
         for args in (
             ["disable", "--now", "nitc-wifi.timer"],
             ["stop", "nitc-wifi.service"],
         ):
             try:
-                _systemctl(args, runner)
+                runner(
+                    ["systemctl", "--user"] + args,
+                    timeout=30,
+                    as_user=target_user,
+                )
             except Exception:
                 pass
-        remove_unit_files(paths, "full")
-        try:
-            _systemctl(["daemon-reload"], runner)
-        except Exception:
-            pass
-        remove_hooks(paths)
-    else:
-        if target_user:
-            if _bus_available(target_user):
-                for args in (
-                    ["disable", "--now", "nitc-wifi.timer"],
-                    ["stop", "nitc-wifi.service"],
-                ):
-                    try:
-                        runner(
-                            ["systemctl", "--user"] + args,
-                            timeout=30,
-                            as_user=target_user,
-                        )
-                    except Exception:
-                        pass
-            for sub in ("timers.target.wants", "default.target.wants"):
-                link = paths.user_path(target_user, ".config", "systemd", "user", sub, "nitc-wifi.timer")
-                try:
-                    if link.is_symlink() or link.exists():
-                        link.unlink()
-                except OSError:
-                    pass
-            if _bus_available(target_user):
-                try:
-                    runner(
-                        ["systemctl", "--user", "daemon-reload"],
-                        timeout=30,
-                        as_user=target_user,
-                    )
-                except Exception:
-                    pass
-        remove_unit_files(paths, "standard")
-
-
-def cleanup_mode_artifacts(
-    paths: InstallPaths,
-    mode: str,
-    target_user: Optional[str],
-    *,
-    runner: Callable[..., CommandResult] = run_command,
-    remove_state: bool = True,
-) -> None:
-    _disable_mode_units(paths, mode, target_user, runner)
-    if remove_state:
-        try:
-            if mode == "full":
-                if paths.full_state_dir.exists():
-                    shutil.rmtree(paths.full_state_dir)
-            elif target_user:
-                state_dir = paths.user_state_dir(target_user)
-                if state_dir.exists():
-                    shutil.rmtree(state_dir)
-        except OSError:
-            pass
+    if target_user:
+        for sub in ("timers.target.wants", "default.target.wants"):
+            link = paths.user_path(target_user, ".config", "systemd", "user", sub, "nitc-wifi.timer")
+            try:
+                if link.is_symlink() or link.exists():
+                    link.unlink()
+            except OSError:
+                pass
+        if _bus_available(target_user):
+            try:
+                runner(
+                    ["systemctl", "--user", "daemon-reload"],
+                    timeout=30,
+                    as_user=target_user,
+                )
+            except Exception:
+                pass
+    remove_unit_files(paths)
 
 
 def _safe_remove_user_state(paths: InstallPaths, target_user: str, config: dict) -> None:
+    if not target_user:
+        return
     candidates: list[Path] = [paths.user_state_dir(target_user)]
     configured = config.get("StateDir") if config else ""
     if configured:
@@ -508,31 +544,15 @@ def _safe_remove_user_state(paths: InstallPaths, target_user: str, config: dict)
             pass
 
 
-def _configured_mode_from_file(path: Path) -> Optional[str]:
-    try:
-        import json
-
-        obj = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(obj, dict):
-            mode = str(obj.get("Mode", "")).strip().lower()
-            if mode in ("standard", "full"):
-                return mode
-    except Exception:
-        pass
-    return None
-
-
 def _resolve_target_user(opts: InstallOptions, existing: Optional[dict]) -> str:
-    if opts.mode != "standard":
-        return ""
     candidate = opts.user
-    if not candidate and existing and existing.get("Mode") == "standard":
+    if not candidate and existing:
         candidate = existing.get("TargetUser") or ""
     if not candidate:
         candidate = os.environ.get("SUDO_USER") or ""
     if not candidate or candidate == "root":
         raise InstallError(
-            "Standard mode needs a non-root Linux user. Run via sudo from your "
+            "The installer needs a non-root Linux user. Run via sudo from your "
             "desktop user, or pass --user USER."
         )
     try:
@@ -571,19 +591,15 @@ def _read_stdin_password(reader: Callable[[], str]) -> str:
 
 
 def _read_existing_credentials(
-    paths: InstallPaths,
     existing: Optional[dict],
     runner: Callable[..., CommandResult],
 ) -> Optional[tuple[str, str]]:
     if not existing:
         return None
-    old_mode = existing.get("Mode", "standard")
     old_target = existing.get("TargetUser") or None
     try:
         return load_credentials(
-            old_mode,
             existing,
-            paths.full_cred_path,
             as_user=old_target,
             runner=runner,
         )
@@ -593,15 +609,19 @@ def _read_existing_credentials(
 
 def _resolve_credentials(
     opts: InstallOptions,
-    paths: InstallPaths,
     existing: Optional[dict],
     *,
+    allow_existing_credentials: bool,
     runner: Callable[..., CommandResult],
     input_func: Callable[[str], str],
     password_func: Callable[[str], str],
     stdin_reader: Callable[[], str],
 ) -> tuple[str, str, bool]:
-    existing_creds = _read_existing_credentials(paths, existing, runner)
+    existing_creds = (
+        _read_existing_credentials(existing, runner)
+        if allow_existing_credentials
+        else None
+    )
     existing_username = (existing or {}).get("Username") or ""
     if opts.keep_credentials:
         if existing_creds is None:
@@ -642,24 +662,19 @@ def _resolve_credentials(
 
 
 def _store_credentials(
-    mode: str,
     username: str,
     password: str,
-    paths: InstallPaths,
     target_user: str,
     *,
     runner: Callable[..., CommandResult],
 ) -> None:
     try:
-        if mode == "full":
-            store_full_credentials(paths.full_cred_path, username, password, runner=runner)
-        else:
-            store_standard_password(
-                username,
-                password,
-                as_user=target_user or None,
-                runner=runner,
-            )
+        store_standard_password(
+            username,
+            password,
+            as_user=target_user or None,
+            runner=runner,
+        )
     except CredentialError as exc:
         raise InstallError(str(exc)) from exc
 
@@ -670,48 +685,31 @@ def _print_install_summary(
     config: dict,
     backend_name: str,
 ) -> None:
-    mode = config["Mode"]
     target_user = config.get("TargetUser") or ""
+    state_dir = paths.user_state_dir(target_user)
     out("")
     out("NITC WiFi Auto Login is installed")
     out("=" * 42)
-    out(f"  Mode              : {mode}")
     out(f"  Configured SSID   : {config['Ssid']}")
     out(f"  Wi-Fi profile     : {config['ProfileName']} ({backend_name})")
     out(f"  Portal URL        : {config['PortalUrl']}")
     out(f"  Poll interval     : {config['PollMinutes']} minute(s)")
-    out(f"  Active connect    : {'enabled' if config['ActiveConnect'] else 'disabled'}")
     if target_user:
         out(f"  Target user       : {target_user}")
     out(f"  Config file       : {paths.config_path}")
-    if mode == "full":
-        state_dir = paths.full_state_dir
-        out(f"  Log file          : {state_dir / 'nitc-wifi.log'}")
-        out(f"  Credentials file  : {paths.full_cred_path} (systemd-creds)")
-    else:
-        state_dir = paths.user_state_dir(target_user)
-        out(f"  Log file          : {state_dir / 'nitc-wifi.log'}")
-        out("  Credentials       : stored in the user's desktop keyring (libsecret)")
+    out(f"  Log file          : {state_dir / 'nitc-wifi.log'}")
+    out("  Credentials       : stored in the user's desktop keyring (libsecret)")
     out("")
     out("Commands:")
-    if mode == "full":
-        out("  Run now    : sudo nitc-wifi run --mode full")
-        out("  Show status: sudo nitc-wifi status --mode full")
-        out("  Uninstall  : sudo ./uninstall.sh")
-    else:
-        out("  Run now    : nitc-wifi run --mode standard")
-        out("  Show status: nitc-wifi status --mode standard")
-        out("  Uninstall  : sudo ./uninstall.sh")
+    out("  Run now    : nitc-wifi run")
+    out("  Show status: nitc-wifi status")
+    out("  Uninstall  : sudo ./uninstall.sh")
     out("")
     out("Notes:")
-    out("  - The timer checks every " + str(config["PollMinutes"]) + " minute(s) and at login/boot/network-up.")
-    if mode == "full":
-        out("  - Full mode runs as root, can switch to the configured SSID, stores")
-        out("    credentials with systemd-creds, and installs a network-up hook.")
-    else:
-        out("  - Standard mode runs as your user and relies on the saved Wi-Fi")
-        out("    profile to connect automatically.")
-    out("  - Re-run sudo ./install.sh to change credentials, mode or settings.")
+    out("  - The timer checks every " + str(config["PollMinutes"]) + " minute(s) and at login.")
+    out("  - The background check runs as your user and relies on the saved Wi-Fi")
+    out("    profile to connect automatically.")
+    out("  - Re-run sudo ./install.sh to change credentials or settings.")
     out("")
 
 
@@ -732,11 +730,8 @@ def perform_install(
     if err is None:
         err = lambda text: print(text, file=sys.stderr)  # noqa: E731
 
-    mode = (opts.mode or "standard").strip().lower()
-    if mode not in ("standard", "full"):
-        err("ERROR: mode must be 'standard' or 'full'.")
-        return 1
-    opts.mode = mode
+    raw_existing = _read_raw_config(paths.config_path)
+    legacy_install = _raw_looks_legacy(raw_existing) or _has_legacy_artifacts(paths)
 
     existing: Optional[dict] = None
     if paths.config_path.exists():
@@ -777,9 +772,8 @@ def perform_install(
         if poll_minutes < 1 or poll_minutes > 1440:
             raise InstallError("Poll minutes must be between 1 and 1440.")
         iface = (opts.iface if opts.iface is not None else (existing or {}).get("Interface") or "").strip()
-        old_mode = (existing or {}).get("Mode") if existing else None
-        old_target_user = (existing or {}).get("TargetUser") if existing else None
-        old_username = (existing or {}).get("Username") if existing else ""
+        old_target_user = (existing or {}).get("TargetUser") or ""
+        old_username = (existing or {}).get("Username") or ""
 
         if not command_exists("systemctl"):
             raise InstallError("systemctl was not found; systemd is required.")
@@ -799,8 +793,8 @@ def perform_install(
 
         username, password, keep = _resolve_credentials(
             opts,
-            paths,
             existing,
+            allow_existing_credentials=not legacy_install,
             runner=credential_runner,
             input_func=input_func,
             password_func=password_func,
@@ -815,45 +809,31 @@ def perform_install(
         need_store = not (
             keep
             and existing
-            and old_mode == mode
-            and (mode == "full" or old_target_user == target_user)
+            and not legacy_install
+            and old_target_user == target_user
             and old_username == username
         )
         if need_store:
             _store_credentials(
-                mode,
                 username,
                 password,
-                paths,
                 target_user,
                 runner=credential_runner,
             )
 
-        # Clean up the old mode if switching, and remove stale credentials.
-        if existing and old_mode and old_mode != mode:
-            cleanup_mode_artifacts(
+        if legacy_install:
+            cleanup_legacy_install(
                 paths,
-                old_mode,
-                old_target_user or target_user,
+                was_elevated=True,
                 runner=command_runner,
+                out=out,
             )
-            try:
-                remove_credentials(
-                    old_mode,
-                    existing,
-                    paths.full_cred_path,
-                    target_user=old_target_user or target_user,
-                    runner=credential_runner,
-                )
-            except Exception:
-                pass
         elif (
             existing
-            and mode == "standard"
             and old_username
             and (
                 old_username != username
-                or (old_mode == "standard" and old_target_user and old_target_user != target_user)
+                or (old_target_user and old_target_user != target_user)
             )
         ):
             clear_standard_password(
@@ -864,34 +844,27 @@ def perform_install(
 
         install_app_files(paths)
 
-        state_dir = str(paths.user_state_dir(target_user)) if mode == "standard" else ""
+        state_dir = str(paths.user_state_dir(target_user))
         config = {
             "Version": 1,
-            "Mode": mode,
             "Ssid": ssid,
             "ProfileName": profile_name,
             "PortalUrl": portal_url,
             "ProbeUrl": (existing or {}).get("ProbeUrl") or DEFAULT_PROBE_URL,
             "ProbeIpUrl": (existing or {}).get("ProbeIpUrl") or DEFAULT_PROBE_IP_URL,
-            "ActiveConnect": mode == "full",
             "PollMinutes": poll_minutes,
             "Username": username,
-            "TargetUser": target_user if mode == "standard" else "",
+            "TargetUser": target_user,
             "Interface": iface,
             "Backend": backend_name,
             "StateDir": state_dir,
             "InstalledAt": (existing or {}).get("InstalledAt") or now_utc_iso(),
         }
-        write_units(paths, mode, poll_minutes)
-        if mode == "full":
-            install_hooks(paths, backend_name)
-        else:
-            remove_hooks(paths)
+        write_units(paths, poll_minutes)
         write_config(paths.config_path, config)
         enable_units(
             paths,
-            mode,
-            target_user or None,
+            target_user,
             skip_start=opts.skip_start,
             runner=command_runner,
             out=out,
@@ -953,14 +926,16 @@ def perform_uninstall(
         err("Nothing was removed. Fix or remove the configuration manually and try again.")
         return 1
 
-    mode = config.get("Mode", "standard")
+    raw_config = _read_raw_config(paths.config_path)
+    legacy_install = _raw_looks_legacy(raw_config) or _has_legacy_artifacts(paths)
     target_user = opts.user or config.get("TargetUser") or None
-    if mode == "standard" and not target_user:
+    if not target_user:
         if os.environ.get("SUDO_USER") and os.environ.get("SUDO_USER") != "root":
             target_user = os.environ.get("SUDO_USER")
         else:
-            target_user = current_username() if current_username() != "root" else None
-    if mode == "standard" and not target_user:
+            current = current_username()
+            target_user = current if current != "root" else None
+    if not target_user and not legacy_install:
         err("ERROR: could not determine the target Linux user; pass --user USER.")
         return 1
 
@@ -990,33 +965,25 @@ def perform_uninstall(
         out(f"Removed Wi-Fi profile '{config['ProfileName']}' for '{config['Ssid']}'.")
     else:
         out(f"Wi-Fi profile '{config['ProfileName']}' was not present; nothing to delete.")
-    cleanup_mode_artifacts(
+
+    disable_user_units(paths, target_user, command_runner)
+    cleanup_legacy_install(
         paths,
-        mode,
-        target_user,
+        was_elevated=legacy_install,
         runner=command_runner,
-        remove_state=False,
+        out=out,
     )
-    # Remove both possible state locations carefully.
-    if mode == "full":
+    if target_user:
+        _safe_remove_user_state(paths, target_user, config)
+    if target_user or not legacy_install:
         try:
-            if paths.full_state_dir.exists():
-                shutil.rmtree(paths.full_state_dir)
-        except OSError as exc:
-            errors.append(f"could not remove {paths.full_state_dir}: {exc}")
-    else:
-        _safe_remove_user_state(paths, target_user or "", config)
-    try:
-        remove_credentials(
-            mode,
-            config,
-            paths.full_cred_path,
-            target_user=target_user,
-            runner=credential_runner,
-        )
-    except Exception as exc:
-        errors.append(f"could not remove credentials: {redact_text(exc)}")
-    remove_hooks(paths)
+            remove_credentials(
+                config,
+                target_user=target_user,
+                runner=credential_runner,
+            )
+        except Exception as exc:
+            errors.append(f"could not remove credentials: {redact_text(exc)}")
     remove_app_files(paths)
     try:
         if paths.config_path.exists():

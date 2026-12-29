@@ -219,20 +219,12 @@ function Get-RunConfig {
     if ($null -ne $prop -and $null -ne $prop.Value) { $probeIpUrl = [string]$prop.Value }
     if (-not (Test-HttpUri $probeIpUrl)) { $probeIpUrl = $script:DefaultProbeIpUrl }
 
-    $activeConnect = $false
-    $prop = $cfg.PSObject.Properties['ActiveConnect']
-    if ($null -ne $prop -and $null -ne $prop.Value) {
-        if ($prop.Value -is [bool]) { $activeConnect = [bool]$prop.Value }
-        elseif ([string]$prop.Value -ieq 'true') { $activeConnect = $true }
-    }
-
     return [pscustomobject]@{
         Ssid = $ssid
         ProfileName = $profileName
         PortalUrl = $portalUrl
         ProbeUrl = $probeUrl
         ProbeIpUrl = $probeIpUrl
-        ActiveConnect = $activeConnect
     }
 }
 
@@ -416,48 +408,6 @@ function Invoke-Main {
     $currentSsid = ''
     if ($null -ne $conn -and $null -ne $conn.Ssid) { $currentSsid = [string]$conn.Ssid }
     $onTarget = ((-not [string]::IsNullOrEmpty($currentSsid)) -and [string]::Equals($currentSsid, $targetSsid, [System.StringComparison]::Ordinal))
-
-    if (-not $onTarget) {
-        $elevated = $false
-        try { $elevated = [bool](Test-IsElevated) } catch { $elevated = $false }
-        if ($config.ActiveConnect -and $elevated) {
-            $visible = @()
-            try { $visible = @(Get-VisibleSsids -InterfaceAlias $iface) } catch { $visible = @() }
-            $seenTarget = $false
-            foreach ($candidateSsid in $visible) {
-                if ($null -eq $candidateSsid) { continue }
-                if ([string]::Equals([string]$candidateSsid, $targetSsid, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $seenTarget = $true
-                    break
-                }
-            }
-            if ($seenTarget) {
-                Write-CompatLog -Level 'INFO' -Message ('Connecting to ' + $targetSsid + ' on ' + $iface + '.')
-                $connectResult = $null
-                try {
-                    $connectResult = Connect-NitcWifi -Ssid $targetSsid -ProfileName ([string]$config.ProfileName) -InterfaceAlias $iface -TimeoutSec 15
-                } catch {
-                    $connectResult = $null
-                }
-                if ($null -ne $connectResult -and $connectResult.Connected -eq $true) {
-                    Write-CompatLog -Level 'INFO' -Message ('Connected to ' + $targetSsid + '.')
-                } else {
-                    $reason = 'connection timed out'
-                    if ($null -ne $connectResult -and $null -ne $connectResult.Message) {
-                        $text = ConvertTo-LogText $connectResult.Message
-                        if (-not [string]::IsNullOrEmpty($text)) { $reason = $text }
-                    }
-                    Write-DedupLog -Level 'WARN' -Message ('Could not connect to ' + $targetSsid + ': ' + $reason) -ErrorKey 'connect-failed' -WindowMinutes 15
-                }
-                try { $conn = Get-WifiConnection -InterfaceAlias $iface } catch { $conn = $null }
-                $currentSsid = ''
-                if ($null -ne $conn -and $null -ne $conn.Ssid) { $currentSsid = [string]$conn.Ssid }
-                $onTarget = ((-not [string]::IsNullOrEmpty($currentSsid)) -and [string]::Equals($currentSsid, $targetSsid, [System.StringComparison]::Ordinal))
-            } else {
-                Write-DedupLog -Level 'WARN' -Message ($targetSsid + ' is not in range.') -ErrorKey 'ssid-not-visible' -WindowMinutes 15
-            }
-        }
-    }
 
     if (-not $onTarget) {
         $currentDisplay = 'none'

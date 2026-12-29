@@ -1,7 +1,7 @@
 """Installer/uninstaller tests against a temporary root and fake commands.
 
-These tests never invoke systemctl, secret-tool or systemd-creds and never
-touch /etc, /var, /usr/local or the real user systemd directories.
+These tests never invoke systemctl or secret-tool and never touch /etc,
+/var, /usr/local or the real user systemd directories.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from nitc_wifi.installer import (
     enable_units,
     perform_install,
     perform_uninstall,
-    remove_hooks,
+    remove_legacy_hooks,
     render_units,
     write_units,
 )
@@ -90,16 +90,6 @@ def credential_handler(argv, kwargs):
         if len(argv) > 1 and argv[1] == "lookup":
             return CommandResult(0, "stored-secret\n", "")
         return CommandResult(0, "", "")
-    if argv[0] == "systemd-creds":
-        if len(argv) > 1 and argv[1] == "encrypt":
-            return CommandResult(0, "ENCRYPTED-CIPHERTEXT\n", "")
-        if len(argv) > 1 and argv[1] == "decrypt":
-            return CommandResult(
-                0,
-                json.dumps({"Username": "alice", "Password": "stored-secret"}),
-                "",
-            )
-        return CommandResult(0, "", "")
     return CommandResult(0, "", "")
 
 
@@ -133,18 +123,7 @@ class InstallerTests(unittest.TestCase):
 
     def standard_options(self, **overrides):
         values = {
-            "mode": "standard",
             "user": self.user,
-            "username": "alice",
-            "password_stdin": True,
-            "non_interactive": True,
-        }
-        values.update(overrides)
-        return InstallOptions(**values)
-
-    def full_options(self, **overrides):
-        values = {
-            "mode": "full",
             "username": "alice",
             "password_stdin": True,
             "non_interactive": True,
@@ -210,33 +189,26 @@ class InstallerTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # Template rendering and units
     # ------------------------------------------------------------------
-    def test_render_units_standard_and_full_contents(self):
-        service, timer = render_units(self.paths, "standard", 7)
-        self.assertIn("Description=NITC WiFi Auto Login (Standard mode)", service)
+    def test_render_units_contents(self):
+        service, timer = render_units(self.paths, 7)
+        self.assertIn("Description=NITC WiFi Auto Login", service)
+        self.assertNotIn("Standard mode", service)
         self.assertIn(f"ConditionPathExists={self.paths.config_path}", service)
-        self.assertIn(f"ExecStart={self.paths.bin_path} run --mode standard", service)
+        self.assertIn(f"ExecStart={self.paths.bin_path} run", service)
+        self.assertNotIn("--mode", service)
         self.assertNotIn("@CONFIG_PATH@", service)
         self.assertNotIn("@BIN_PATH@", service)
         self.assertIn("every 7 minute(s)", timer)
         self.assertIn("OnStartupSec=15s", timer)
+        self.assertNotIn("OnBootSec", timer)
         self.assertIn("OnUnitActiveSec=7min", timer)
         self.assertIn("WantedBy=timers.target", timer)
         self.assertNotIn("@POLL_MINUTES@", timer)
         self.assertNotIn("@TIMER_TRIGGER@", timer)
 
-        service, timer = render_units(self.paths, "full", 3)
-        self.assertIn("Description=NITC WiFi Auto Login (Full mode)", service)
-        self.assertIn(f"ConditionPathExists={self.paths.config_path}", service)
-        self.assertIn(f"ExecStart={self.paths.bin_path} run --mode full", service)
-        self.assertIn("every 3 minute(s)", timer)
-        self.assertIn("OnBootSec=30s", timer)
-        self.assertIn("OnUnitActiveSec=3min", timer)
-        self.assertNotIn("@POLL_MINUTES@", timer)
-        self.assertNotIn("@TIMER_TRIGGER@", timer)
-
-    def test_write_units_standard_uses_user_dir_and_full_uses_system_dir(self):
+    def test_write_units_uses_user_dir(self):
         standard_paths = self.make_paths("units-standard")
-        written = write_units(standard_paths, "standard", 5)
+        written = write_units(standard_paths, 5)
         expected = [
             standard_paths.systemd_user_dir / "nitc-wifi.service",
             standard_paths.systemd_user_dir / "nitc-wifi.timer",
@@ -247,19 +219,6 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
         self.assertFalse((standard_paths.systemd_system_dir / "nitc-wifi.service").exists())
         self.assertIn("OnStartupSec=15s", expected[1].read_text(encoding="utf-8"))
-
-        full_paths = self.make_paths("units-full")
-        written = write_units(full_paths, "full", 5)
-        expected = [
-            full_paths.systemd_system_dir / "nitc-wifi.service",
-            full_paths.systemd_system_dir / "nitc-wifi.timer",
-        ]
-        self.assertEqual(written, expected)
-        for path in expected:
-            self.assertTrue(path.exists())
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
-        self.assertFalse((full_paths.systemd_user_dir / "nitc-wifi.service").exists())
-        self.assertIn("OnBootSec=30s", expected[1].read_text(encoding="utf-8"))
 
     # ------------------------------------------------------------------
     # Standard installation
@@ -282,7 +241,8 @@ class InstallerTests(unittest.TestCase):
 
         cfg = self.read_config()
         self.assertEqual(cfg["Version"], 1)
-        self.assertEqual(cfg["Mode"], "standard")
+        self.assertNotIn("Mode", cfg)
+        self.assertNotIn("ActiveConnect", cfg)
         self.assertEqual(cfg["Ssid"], "CampusNet")
         self.assertEqual(cfg["ProfileName"], "CampusProfile")
         self.assertEqual(cfg["PortalUrl"], DEFAULT_PORTAL_URL)
@@ -290,7 +250,6 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(cfg["Username"], "alice")
         self.assertEqual(cfg["TargetUser"], self.user)
         self.assertEqual(cfg["Backend"], "nmcli")
-        self.assertFalse(cfg["ActiveConnect"])
         self.assertEqual(cfg["Interface"], "wlan0")
         self.assertEqual(cfg["StateDir"], str(self.paths.user_state_dir(self.user)))
         self.assertTrue(cfg["InstalledAt"])
@@ -301,7 +260,7 @@ class InstallerTests(unittest.TestCase):
         # App package, templates and launcher.
         self.assertTrue((self.paths.install_dir / "nitc_wifi" / "__init__.py").is_file())
         self.assertTrue((self.paths.install_dir / "systemd" / "nitc-wifi.timer.in").is_file())
-        self.assertTrue((self.paths.install_dir / "hooks" / "90-nitc-wifi-nm").is_file())
+        self.assertFalse((self.paths.install_dir / "hooks").exists())
         launcher = self.paths.bin_path
         self.assertTrue(launcher.is_file())
         self.assertEqual(stat.S_IMODE(launcher.stat().st_mode), 0o755)
@@ -309,13 +268,15 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(installer.LAUNCHER_MARKER, launcher_text)
         self.assertIn(str(self.paths.install_dir), launcher_text)
 
-        # User units only; no system units, no full-mode hooks.
+        # User units only; no system units or legacy hooks.
         self.assertTrue((self.paths.systemd_user_dir / "nitc-wifi.service").is_file())
         self.assertTrue((self.paths.systemd_user_dir / "nitc-wifi.timer").is_file())
+        service_text = (self.paths.systemd_user_dir / "nitc-wifi.service").read_text(encoding="utf-8")
+        self.assertNotIn("--mode", service_text)
         self.assertFalse((self.paths.systemd_system_dir / "nitc-wifi.service").exists())
         self.assertFalse((self.paths.systemd_system_dir / "nitc-wifi.timer").exists())
-        for target, _template in installer._hook_paths(self.paths).values():
-            self.assertFalse(target.exists(), f"hook should not be installed: {target}")
+        for target in installer._legacy_hook_paths(self.paths):
+            self.assertFalse(target.exists(), f"legacy hook should not be installed: {target}")
 
         # Offline enablement creates the timers.target.wants symlink.
         link = self.paths.user_systemd_wants_dir(self.user) / "nitc-wifi.timer"
@@ -389,7 +350,7 @@ class InstallerTests(unittest.TestCase):
         opts = self.standard_options(user="root")
         code, _out, err, backend, _command_runner, credential_runner = self.run_install(opts)
         self.assertEqual(code, 1)
-        self.assertIn("Standard mode needs a non-root Linux user", "\n".join(err))
+        self.assertIn("The installer needs a non-root Linux user", "\n".join(err))
         self.assertEqual(backend.created, [])
         self.assertEqual(credential_runner.calls, [])
         self.assertFalse(self.paths.config_path.exists())
@@ -403,171 +364,292 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(self.paths.config_path.exists())
 
     # ------------------------------------------------------------------
-    # Full installation
+    # Re-run behavior
     # ------------------------------------------------------------------
-    def test_full_install_writes_system_units_hooks_and_systemd_creds(self):
-        full_paths = self.make_paths("full-root")
-        backend = FakeBackend("nmcli")
-        command_runner = RecordingRunner()
-        credential_runner = RecordingRunner(credential_handler)
-        opts = self.full_options(poll_minutes=11, iface="wlan0")
-        code, out, err, backend, command_runner, credential_runner = self.run_install(
-            opts,
-            paths=full_paths,
-            backend=backend,
-            command_runner=command_runner,
-            credential_runner=credential_runner,
-            stdin_text="fullsecret\n",
+    def test_rerun_preserves_settings_state_and_credentials(self):
+        self.bus_available.return_value = True
+        first_opts = self.standard_options(
+            ssid="CampusNet",
+            profile_name="CampusProfile",
+            poll_minutes=7,
+            iface="wlan0",
+        )
+        code, _out, err, _backend, _command_runner, _credentials = self.run_install(
+            first_opts, stdin_text="first-secret\n"
         )
         self.assertEqual(code, 0, err)
-        self.assertEqual(err, [])
-        self.assertEqual(backend.created, [(DEFAULT_SSID, DEFAULT_PROFILE_NAME, "wlan0")])
+        first_cfg = self.read_config()
+        installed_at = first_cfg["InstalledAt"]
+        state_dir = self.paths.user_state_dir(self.user)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "state.json").write_text('{"LastStatus": "Online"}', encoding="utf-8")
 
-        cfg = self.read_config(full_paths)
-        self.assertEqual(cfg["Mode"], "full")
-        self.assertTrue(cfg["ActiveConnect"])
-        self.assertEqual(cfg["StateDir"], "")
-        self.assertEqual(cfg["TargetUser"], "")
-        self.assertEqual(cfg["Backend"], "nmcli")
+        command_runner = RecordingRunner()
+        credential_runner = RecordingRunner(credential_handler)
+        rerun_opts = self.standard_options(
+            ssid=None,
+            profile_name=None,
+            poll_minutes=None,
+            iface=None,
+            username=None,
+            password_stdin=False,
+            non_interactive=True,
+        )
+        code, out, err, backend, _command_runner, credential_runner = self.run_install(
+            rerun_opts,
+            backend=FakeBackend("nmcli"),
+            command_runner=command_runner,
+            credential_runner=credential_runner,
+        )
+        self.assertEqual(code, 0, err)
+        cfg = self.read_config()
+        self.assertEqual(cfg["Ssid"], "CampusNet")
+        self.assertEqual(cfg["ProfileName"], "CampusProfile")
+        self.assertEqual(cfg["PollMinutes"], 7)
+        self.assertEqual(cfg["Interface"], "wlan0")
         self.assertEqual(cfg["Username"], "alice")
-        self.assertEqual(cfg["PollMinutes"], 11)
-        self.assertEqual(stat.S_IMODE(full_paths.config_path.stat().st_mode), 0o644)
-        self.assert_password_absent_from_root("fullsecret", full_paths)
-
-        # System units, not user units.
-        service_path = full_paths.systemd_system_dir / "nitc-wifi.service"
-        timer_path = full_paths.systemd_system_dir / "nitc-wifi.timer"
-        self.assertTrue(service_path.is_file())
-        self.assertTrue(timer_path.is_file())
-        self.assertEqual(stat.S_IMODE(service_path.stat().st_mode), 0o644)
-        self.assertIn("run --mode full", service_path.read_text(encoding="utf-8"))
-        self.assertIn("OnBootSec=30s", timer_path.read_text(encoding="utf-8"))
-        self.assertIn("OnUnitActiveSec=11min", timer_path.read_text(encoding="utf-8"))
-        self.assertFalse((full_paths.systemd_user_dir / "nitc-wifi.service").exists())
-        self.assertFalse((full_paths.systemd_user_dir / "nitc-wifi.timer").exists())
-
-        # NetworkManager hook only for nmcli.
-        nm_hook = full_paths.nm_dispatch_dir / "90-nitc-wifi"
-        self.assertTrue(nm_hook.is_file())
-        self.assertEqual(stat.S_IMODE(nm_hook.stat().st_mode), 0o755)
-        self.assertIn(installer.HOOK_MARKER, nm_hook.read_text(encoding="utf-8"))
-        self.assertFalse((full_paths.ifup_dir / "nitc-wifi").exists())
-        self.assertFalse((full_paths.networkd_dir / "90-nitc-wifi").exists())
-
-        # Encrypted credential file under the temporary root.
+        self.assertEqual(cfg["TargetUser"], self.user)
+        self.assertEqual(cfg["InstalledAt"], installed_at)
+        self.assertNotIn("Mode", cfg)
+        self.assertNotIn("ActiveConnect", cfg)
+        self.assertEqual(backend.created, [("CampusNet", "CampusProfile", "wlan0")])
         self.assertEqual(
-            full_paths.full_cred_path,
-            full_paths.root / "etc/credstore.encrypted/nitc-wifi.cred",
+            (state_dir / "state.json").read_text(encoding="utf-8"),
+            '{"LastStatus": "Online"}',
         )
-        self.assertTrue(full_paths.full_cred_path.is_file())
-        self.assertEqual(stat.S_IMODE(full_paths.full_cred_path.stat().st_mode), 0o600)
-        self.assertEqual(
-            stat.S_IMODE(full_paths.full_cred_path.parent.stat().st_mode), 0o700
-        )
-        self.assertEqual(
-            full_paths.full_cred_path.read_text(encoding="utf-8"),
-            "ENCRYPTED-CIPHERTEXT\n",
-        )
-        encrypt_argv = [
-            "systemd-creds",
-            "encrypt",
-            "--name=nitc-wifi-creds",
-            "--with-key=auto",
-            "-",
-            "-",
+        lookup_argv = [
+            "secret-tool",
+            "lookup",
+            "service",
+            "nitc-wifi",
+            "username",
+            "alice",
         ]
-        encrypt_calls = credential_runner.find(encrypt_argv)
-        self.assertEqual(len(encrypt_calls), 1)
-        payload = json.loads(encrypt_calls[0]["input_text"])
-        self.assertEqual(payload, {"Username": "alice", "Password": "fullsecret"})
-        self.assertNotIn("fullsecret", " ".join(encrypt_argv))
-        self.assertIn("Credentials file  :", "\n".join(out))
-        self.assertIn(str(full_paths.full_cred_path), "\n".join(out))
-
-        # Systemd system calls for the full-mode timer.
+        store_argv = [
+            "secret-tool",
+            "store",
+            "--label=NITC WiFi",
+            "service",
+            "nitc-wifi",
+            "username",
+            "alice",
+        ]
+        self.assertEqual(len(credential_runner.find(lookup_argv)), 1)
+        self.assertEqual(credential_runner.find(store_argv), [])
         self.assertEqual(
             command_runner.argvs,
             [
-                ["systemctl", "daemon-reload"],
-                ["systemctl", "enable", "nitc-wifi.timer"],
-                ["systemctl", "restart", "nitc-wifi.timer"],
+                ["systemctl", "--user", "daemon-reload"],
+                ["systemctl", "--user", "enable", "nitc-wifi.timer"],
+                ["systemctl", "--user", "restart", "nitc-wifi.timer"],
             ],
         )
-        for _argv, kwargs in command_runner.calls:
-            self.assertIsNone(kwargs.get("as_user"))
+        self.assertIn("NITC WiFi Auto Login is installed", "\n".join(out))
 
-    def test_full_install_hooks_for_wpa_cli_and_iwctl(self):
-        # wpa_cli with networkd-dispatcher parent present installs ifup + networkd.
-        wpa_paths = self.make_paths("full-wpa")
-        wpa_paths.networkd_parent.mkdir(parents=True)
+    def test_rerun_interactive_prompt_keeps_credentials(self):
         code, _out, err, _backend, _command_runner, _credentials = self.run_install(
-            self.full_options(),
-            paths=wpa_paths,
-            backend=FakeBackend("wpa_cli"),
+            self.standard_options(), stdin_text="first-secret\n"
         )
         self.assertEqual(code, 0, err)
-        self.assertTrue((wpa_paths.ifup_dir / "nitc-wifi").is_file())
-        self.assertTrue((wpa_paths.networkd_dir / "90-nitc-wifi").is_file())
-        self.assertFalse((wpa_paths.nm_dispatch_dir / "90-nitc-wifi").exists())
+        prompts = []
+        credential_runner = RecordingRunner(credential_handler)
 
-        # wpa_cli without networkd-dispatcher only installs the if-up hook.
-        wpa_only_paths = self.make_paths("full-wpa-only")
-        code, _out, err, _backend, _command_runner, _credentials = self.run_install(
-            self.full_options(),
-            paths=wpa_only_paths,
-            backend=FakeBackend("wpa_cli"),
+        def keep_default(prompt):
+            prompts.append(prompt)
+            return ""
+
+        code, _out, err, _backend, _command_runner, _credential_runner = self.run_install(
+            self.standard_options(
+                username=None,
+                password_stdin=False,
+                non_interactive=False,
+            ),
+            credential_runner=credential_runner,
+            input_func=keep_default,
         )
         self.assertEqual(code, 0, err)
-        self.assertTrue((wpa_only_paths.ifup_dir / "nitc-wifi").is_file())
-        self.assertFalse((wpa_only_paths.networkd_dir / "90-nitc-wifi").exists())
-        self.assertFalse((wpa_only_paths.nm_dispatch_dir / "90-nitc-wifi").exists())
+        self.assertEqual(prompts, ["Keep existing saved credentials? [Y/n] "])
+        store_argv = [
+            "secret-tool",
+            "store",
+            "--label=NITC WiFi",
+            "service",
+            "nitc-wifi",
+            "username",
+            "alice",
+        ]
+        self.assertEqual(credential_runner.find(store_argv), [])
 
-        # iwctl installs the networkd hook and the if-up hook when if-up.d exists.
-        iwd_paths = self.make_paths("full-iwd")
-        iwd_paths.ifup_dir.mkdir(parents=True)
+    def test_rerun_with_changed_username_clears_old_keyring_entry(self):
         code, _out, err, _backend, _command_runner, _credentials = self.run_install(
-            self.full_options(),
-            paths=iwd_paths,
-            backend=FakeBackend("iwctl"),
+            self.standard_options(), stdin_text="first-secret\n"
         )
         self.assertEqual(code, 0, err)
-        self.assertTrue((iwd_paths.networkd_dir / "90-nitc-wifi").is_file())
-        self.assertTrue((iwd_paths.ifup_dir / "nitc-wifi").is_file())
-        self.assertFalse((iwd_paths.nm_dispatch_dir / "90-nitc-wifi").exists())
-
-        # iwctl without if-up.d still installs the networkd hook.
-        iwd_only_paths = self.make_paths("full-iwd-only")
-        code, _out, err, _backend, _command_runner, _credentials = self.run_install(
-            self.full_options(),
-            paths=iwd_only_paths,
-            backend=FakeBackend("iwctl"),
+        credential_runner = RecordingRunner(credential_handler)
+        opts = self.standard_options(
+            username="bob",
+            password_stdin=True,
+            non_interactive=True,
+        )
+        code, _out, err, backend, _command_runner, credential_runner = self.run_install(
+            opts,
+            backend=FakeBackend("nmcli"),
+            credential_runner=credential_runner,
+            stdin_text="second-secret\n",
         )
         self.assertEqual(code, 0, err)
-        self.assertTrue((iwd_only_paths.networkd_dir / "90-nitc-wifi").is_file())
-        self.assertFalse((iwd_only_paths.ifup_dir / "nitc-wifi").exists())
+        cfg = self.read_config()
+        self.assertEqual(cfg["Username"], "bob")
+        clear_argv = [
+            "secret-tool",
+            "clear",
+            "service",
+            "nitc-wifi",
+            "username",
+            "alice",
+        ]
+        clear_calls = credential_runner.find(clear_argv)
+        self.assertEqual(len(clear_calls), 1)
+        self.assertEqual(clear_calls[0]["as_user"], self.user)
+        store_argv = [
+            "secret-tool",
+            "store",
+            "--label=NITC WiFi",
+            "service",
+            "nitc-wifi",
+            "username",
+            "bob",
+        ]
+        store_calls = credential_runner.find(store_argv)
+        self.assertEqual(len(store_calls), 1)
+        self.assertEqual(store_calls[0]["input_text"], "second-secret")
+
+    # ------------------------------------------------------------------
+    # Legacy elevated installation cleanup
+    # ------------------------------------------------------------------
+    def test_install_cleans_legacy_elevated_artifacts_and_writes_standard_config(
+        self,
+    ):
+        legacy_config = {
+            "Version": 1,
+            "Mode": "full",
+            "Ssid": "LegacySSID",
+            "ProfileName": "LegacyProfile",
+            "PortalUrl": DEFAULT_PORTAL_URL,
+            "ProbeUrl": "http://connectivitycheck.gstatic.com/generate_204",
+            "ProbeIpUrl": "http://1.1.1.1/",
+            "PollMinutes": 5,
+            "Username": "legacyuser",
+            "TargetUser": "",
+            "Interface": "wlan0",
+            "Backend": "nmcli",
+            "StateDir": "",
+            "InstalledAt": "2026-01-02T03:04:05.000000Z",
+            "ActiveConnect": True,
+        }
+        self.paths.config_dir.mkdir(parents=True, exist_ok=True)
+        self.paths.config_path.write_text(json.dumps(legacy_config), encoding="utf-8")
+        for candidate in (
+            self.paths.systemd_system_dir / "nitc-wifi.service",
+            self.paths.systemd_system_dir / "nitc-wifi.timer",
+            self.paths.legacy_cred_path,
+            self.paths.legacy_state_dir / "state.json",
+        ):
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            candidate.write_text("legacy artifact\n", encoding="utf-8")
+        managed_hook = self.paths.nm_dispatch_dir / "90-nitc-wifi"
+        managed_hook.parent.mkdir(parents=True, exist_ok=True)
+        managed_hook.write_text(
+            "#!/bin/sh\n# " + installer.LEGACY_HOOK_MARKER + "\n", encoding="utf-8"
+        )
+        unmanaged_hook = self.paths.nm_dispatch_dir / "50-custom"
+        unmanaged_hook.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
+        legacy_link = (
+            self.paths.systemd_system_dir / "timers.target.wants" / "nitc-wifi.timer"
+        )
+        legacy_link.parent.mkdir(parents=True, exist_ok=True)
+        legacy_link.symlink_to(self.paths.systemd_system_dir / "nitc-wifi.timer")
+
+        command_runner = RecordingRunner()
+        credential_runner = RecordingRunner(credential_handler)
+        code, out, err, backend, _command_runner, credential_runner = self.run_install(
+            self.standard_options(),
+            backend=FakeBackend("nmcli"),
+            command_runner=command_runner,
+            credential_runner=credential_runner,
+            stdin_text="new-secret\n",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(
+            "Removed legacy elevated installation artifacts from an earlier version.",
+            "\n".join(out),
+        )
+        cfg = self.read_config()
+        self.assertNotIn("Mode", cfg)
+        self.assertNotIn("ActiveConnect", cfg)
+        self.assertEqual(cfg["Ssid"], "LegacySSID")
+        self.assertEqual(cfg["ProfileName"], "LegacyProfile")
+        self.assertEqual(cfg["PollMinutes"], 5)
+        self.assertEqual(cfg["Interface"], "wlan0")
+        self.assertEqual(cfg["Username"], "alice")
+        self.assertEqual(cfg["TargetUser"], self.user)
+        self.assertEqual(cfg["StateDir"], str(self.paths.user_state_dir(self.user)))
+        self.assert_password_absent_from_root("new-secret")
+
+        self.assertEqual(backend.created, [("LegacySSID", "LegacyProfile", "wlan0")])
+        self.assertFalse((self.paths.systemd_system_dir / "nitc-wifi.service").exists())
+        self.assertFalse((self.paths.systemd_system_dir / "nitc-wifi.timer").exists())
+        self.assertFalse(legacy_link.exists() or legacy_link.is_symlink())
+        self.assertFalse(managed_hook.exists())
+        self.assertTrue(unmanaged_hook.exists())
+        self.assertFalse(self.paths.legacy_cred_path.exists())
+        self.assertFalse(self.paths.legacy_state_dir.exists())
+        self.assertTrue((self.paths.systemd_user_dir / "nitc-wifi.service").is_file())
+        self.assertTrue((self.paths.systemd_user_dir / "nitc-wifi.timer").is_file())
+        self.assertTrue(
+            (self.paths.user_systemd_wants_dir(self.user) / "nitc-wifi.timer").is_symlink()
+        )
+        self.assertEqual(
+            command_runner.argvs,
+            [
+                ["systemctl", "disable", "--now", "nitc-wifi.timer"],
+                ["systemctl", "stop", "nitc-wifi.service"],
+                ["systemctl", "daemon-reload"],
+            ],
+        )
+        lookup_argv = [
+            "secret-tool",
+            "lookup",
+            "service",
+            "nitc-wifi",
+            "username",
+            "alice",
+        ]
+        store_argv = [
+            "secret-tool",
+            "store",
+            "--label=NITC WiFi",
+            "service",
+            "nitc-wifi",
+            "username",
+            "alice",
+        ]
+        self.assertEqual(credential_runner.find(lookup_argv), [])
+        self.assertEqual(len(credential_runner.find(store_argv)), 1)
+
+    def test_cleanup_legacy_install_no_artifacts_is_silent(self):
+        out = []
+        changed = installer.cleanup_legacy_install(
+            self.paths,
+            runner=RecordingRunner(),
+            out=out.append,
+        )
+        self.assertFalse(changed)
+        self.assertEqual(out, [])
 
     # ------------------------------------------------------------------
     # Validation and error paths
     # ------------------------------------------------------------------
-    def test_invalid_mode_is_rejected_and_mode_is_normalized(self):
-        opts = self.standard_options(mode="invalid")
-        code, _out, err, backend, _command_runner, credential_runner = self.run_install(opts)
-        self.assertEqual(code, 1)
-        self.assertEqual(err[0], "ERROR: mode must be 'standard' or 'full'.")
-        self.assertEqual(backend.created, [])
-        self.assertEqual(credential_runner.calls, [])
-        self.assertFalse(self.paths.config_path.exists())
-
-        # Whitespace/case normalization accepts a valid mode.
-        normalized_paths = self.make_paths("normalized-mode")
-        opts = self.full_options(mode="  FULL  ")
-        code, _out, err, _backend, _command_runner, _credentials = self.run_install(
-            opts, paths=normalized_paths
-        )
-        self.assertEqual(code, 0, err)
-        self.assertEqual(opts.mode, "full")
-        self.assertEqual(self.read_config(normalized_paths)["Mode"], "full")
-
     def test_invalid_portal_url_is_rejected(self):
         bad_urls = [
             "",
@@ -759,7 +841,6 @@ class InstallerTests(unittest.TestCase):
         # Reinstall using --keep-credentials: lookup only, no prompt and no store.
         credential_runner = RecordingRunner(credential_handler)
         opts = InstallOptions(
-            mode="standard",
             user=self.user,
             keep_credentials=True,
             non_interactive=True,
@@ -801,7 +882,6 @@ class InstallerTests(unittest.TestCase):
 
     def test_keep_credentials_without_existing_credentials_fails(self):
         opts = InstallOptions(
-            mode="standard",
             user=self.user,
             keep_credentials=True,
             non_interactive=True,
@@ -835,194 +915,98 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(self.paths.install_dir.exists())
         self.assertFalse(self.paths.bin_path.exists())
         self.assertFalse(self.paths.systemd_user_dir.exists())
-        for target, _template in installer._hook_paths(self.paths).values():
+        for target in installer._legacy_hook_paths(self.paths):
             self.assertFalse(target.exists())
 
     # ------------------------------------------------------------------
-    # Mode switching
+    # Uninstall
     # ------------------------------------------------------------------
-    def test_standard_to_full_switch_cleans_standard_artifacts(self):
-        code, _out, err, _backend, _command_runner, _credentials = self.run_install(
-            self.standard_options(), stdin_text="initial\n"
-        )
-        self.assertEqual(code, 0, err)
-        state_dir = self.paths.user_state_dir(self.user)
-        state_dir.mkdir(parents=True, exist_ok=True)
-        (state_dir / "state.json").write_text("{}", encoding="utf-8")
-        self.assertTrue((self.paths.systemd_user_dir / "nitc-wifi.timer").exists())
-        self.assertTrue(
-            (self.paths.user_systemd_wants_dir(self.user) / "nitc-wifi.timer").is_symlink()
+    def test_remove_legacy_hooks_only_removes_managed_files(self):
+        hook_paths = installer._legacy_hook_paths(self.paths)
+        managed = hook_paths[0]
+        unmanaged = hook_paths[1]
+        unrelated = self.paths.nm_dispatch_dir / "50-other"
+        for path in (managed, unmanaged, unrelated):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\n", encoding="utf-8")
+        managed.write_text(
+            "#!/bin/sh\n# " + installer.LEGACY_HOOK_MARKER + "\n", encoding="utf-8"
         )
 
-        def switch_credential_handler(argv, kwargs):
-            if argv[:2] == ["secret-tool", "lookup"]:
-                return CommandResult(0, "stored-secret\n", "")
-            if argv[:2] == ["secret-tool", "clear"]:
-                return CommandResult(0, "", "")
-            if argv[:2] == ["systemd-creds", "encrypt"]:
-                return CommandResult(0, "NEW-CIPHERTEXT\n", "")
-            return CommandResult(0, "", "")
+        removed = remove_legacy_hooks(self.paths)
+        self.assertEqual(removed, [managed])
+        self.assertFalse(managed.exists())
+        self.assertTrue(unmanaged.exists())
+        self.assertTrue(unrelated.exists())
 
-        credential_runner = RecordingRunner(switch_credential_handler)
+    def test_uninstall_legacy_elevated_artifacts_and_preserves_unmanaged_hook(self):
+        legacy_config = {
+            "Version": 1,
+            "Mode": "full",
+            "Ssid": DEFAULT_SSID,
+            "ProfileName": DEFAULT_PROFILE_NAME,
+            "PortalUrl": DEFAULT_PORTAL_URL,
+            "PollMinutes": 5,
+            "Username": "legacyuser",
+            "TargetUser": "",
+            "Interface": "wlan0",
+            "Backend": "nmcli",
+            "StateDir": "",
+            "InstalledAt": "2026-01-02T03:04:05.000000Z",
+            "ActiveConnect": True,
+        }
+        self.paths.config_dir.mkdir(parents=True, exist_ok=True)
+        self.paths.config_path.write_text(json.dumps(legacy_config), encoding="utf-8")
+        for candidate in (
+            self.paths.systemd_system_dir / "nitc-wifi.service",
+            self.paths.systemd_system_dir / "nitc-wifi.timer",
+            self.paths.legacy_cred_path,
+            self.paths.legacy_state_dir / "state.json",
+        ):
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            candidate.write_text("legacy artifact\n", encoding="utf-8")
+        managed_hook = self.paths.nm_dispatch_dir / "90-nitc-wifi"
+        managed_hook.parent.mkdir(parents=True, exist_ok=True)
+        managed_hook.write_text(
+            "#!/bin/sh\n# " + installer.LEGACY_HOOK_MARKER + "\n", encoding="utf-8"
+        )
+        unmanaged_hook = self.paths.nm_dispatch_dir / "50-custom"
+        unmanaged_hook.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
+
+        backend = FakeBackend("nmcli")
         command_runner = RecordingRunner()
-        opts = InstallOptions(
-            mode="full",
-            keep_credentials=True,
-            non_interactive=True,
-            skip_start=True,
-        )
-        code, _out, err, backend, command_runner, credential_runner = self.run_install(
-            opts,
-            backend=FakeBackend("nmcli"),
-            command_runner=command_runner,
-            credential_runner=credential_runner,
-        )
+        credential_runner = RecordingRunner(credential_handler)
+        out = []
+        err = []
+        with mock.patch.object(
+            installer, "current_username", return_value="root"
+        ), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SUDO_USER", None)
+            code = perform_uninstall(
+                UninstallOptions(),
+                self.paths,
+                backend=backend,
+                command_runner=command_runner,
+                credential_runner=credential_runner,
+                out=out.append,
+                err=err.append,
+            )
         self.assertEqual(code, 0, err)
-        cfg = self.read_config()
-        self.assertEqual(cfg["Mode"], "full")
-        self.assertTrue(cfg["ActiveConnect"])
-        self.assertEqual(cfg["TargetUser"], "")
-        self.assertEqual(cfg["StateDir"], "")
-
-        # Old standard artifacts are gone.
-        self.assertFalse((self.paths.systemd_user_dir / "nitc-wifi.service").exists())
-        self.assertFalse((self.paths.systemd_user_dir / "nitc-wifi.timer").exists())
-        self.assertFalse(
-            (self.paths.user_systemd_wants_dir(self.user) / "nitc-wifi.timer").exists()
+        self.assertEqual(err, [])
+        self.assertIn(
+            "Removed legacy elevated installation artifacts from an earlier version.",
+            "\n".join(out),
         )
-        self.assertFalse(state_dir.exists())
-
-        # New full artifacts exist.
-        self.assertTrue((self.paths.systemd_system_dir / "nitc-wifi.service").is_file())
-        self.assertTrue((self.paths.systemd_system_dir / "nitc-wifi.timer").is_file())
-        self.assertTrue((self.paths.nm_dispatch_dir / "90-nitc-wifi").is_file())
-        self.assertTrue(self.paths.full_cred_path.is_file())
-        self.assertEqual(
-            self.paths.full_cred_path.read_text(encoding="utf-8"),
-            "NEW-CIPHERTEXT\n",
-        )
-
-        # Existing saved secret was looked up, re-encrypted for full mode, and
-        # cleared from the standard keyring.
-        encrypt_calls = credential_runner.find(
-            [
-                "systemd-creds",
-                "encrypt",
-                "--name=nitc-wifi-creds",
-                "--with-key=auto",
-                "-",
-                "-",
-            ]
-        )
-        self.assertEqual(len(encrypt_calls), 1)
-        self.assertEqual(
-            json.loads(encrypt_calls[0]["input_text"]),
-            {"Username": "alice", "Password": "stored-secret"},
-        )
-        clear_argv = [
-            "secret-tool",
-            "clear",
-            "service",
-            "nitc-wifi",
-            "username",
-            "alice",
-        ]
-        clear_calls = credential_runner.find(clear_argv)
-        self.assertEqual(len(clear_calls), 1)
-        self.assertEqual(clear_calls[0]["as_user"], self.user)
-        # Full enablement (skip_start=True) only reloads and enables.
-        self.assertEqual(
-            command_runner.argvs,
-            [
-                ["systemctl", "daemon-reload"],
-                ["systemctl", "enable", "nitc-wifi.timer"],
-            ],
-        )
-
-    def test_full_to_standard_switch_cleans_full_artifacts(self):
-        code, _out, err, _backend, _command_runner, _credentials = self.run_install(
-            self.full_options(), stdin_text="fullpass\n"
-        )
-        self.assertEqual(code, 0, err)
-        self.assertTrue(self.paths.full_cred_path.is_file())
-        full_state = self.paths.full_state_dir
-        full_state.mkdir(parents=True, exist_ok=True)
-        (full_state / "state.json").write_text("{}", encoding="utf-8")
-        self.assertTrue((self.paths.nm_dispatch_dir / "90-nitc-wifi").is_file())
-
-        def switch_credential_handler(argv, kwargs):
-            if argv[:2] == ["systemd-creds", "decrypt"]:
-                return CommandResult(
-                    0,
-                    json.dumps({"Username": "alice", "Password": "decrypted-pass"}),
-                    "",
-                )
-            if argv[:2] == ["secret-tool", "store"]:
-                return CommandResult(0, "", "")
-            if argv[:2] == ["secret-tool", "clear"]:
-                return CommandResult(0, "", "")
-            return CommandResult(0, "", "")
-
-        credential_runner = RecordingRunner(switch_credential_handler)
-        command_runner = RecordingRunner()
-        opts = InstallOptions(
-            mode="standard",
-            user=self.user,
-            keep_credentials=True,
-            non_interactive=True,
-        )
-        code, _out, err, backend, command_runner, credential_runner = self.run_install(
-            opts,
-            backend=FakeBackend("nmcli"),
-            command_runner=command_runner,
-            credential_runner=credential_runner,
-        )
-        self.assertEqual(code, 0, err)
-        cfg = self.read_config()
-        self.assertEqual(cfg["Mode"], "standard")
-        self.assertFalse(cfg["ActiveConnect"])
-        self.assertEqual(cfg["TargetUser"], self.user)
-        self.assertEqual(cfg["StateDir"], str(self.paths.user_state_dir(self.user)))
-
-        # Full artifacts are gone.
-        self.assertFalse(self.paths.full_cred_path.exists())
-        self.assertFalse(full_state.exists())
+        self.assertEqual(backend.deleted, [(DEFAULT_SSID, DEFAULT_PROFILE_NAME)])
+        self.assertFalse(self.paths.config_path.exists())
+        self.assertFalse(self.paths.install_dir.exists())
+        self.assertFalse(self.paths.legacy_cred_path.exists())
+        self.assertFalse(self.paths.legacy_state_dir.exists())
         self.assertFalse((self.paths.systemd_system_dir / "nitc-wifi.service").exists())
         self.assertFalse((self.paths.systemd_system_dir / "nitc-wifi.timer").exists())
-        self.assertFalse((self.paths.nm_dispatch_dir / "90-nitc-wifi").exists())
-
-        # Standard artifacts exist.
-        self.assertTrue((self.paths.systemd_user_dir / "nitc-wifi.service").is_file())
-        self.assertTrue((self.paths.systemd_user_dir / "nitc-wifi.timer").is_file())
-        self.assertTrue(
-            (self.paths.user_systemd_wants_dir(self.user) / "nitc-wifi.timer").is_symlink()
-        )
-
-        decrypt_calls = credential_runner.find(
-            [
-                "systemd-creds",
-                "decrypt",
-                "--name=nitc-wifi-creds",
-                str(self.paths.full_cred_path),
-                "-",
-            ]
-        )
-        self.assertEqual(len(decrypt_calls), 1)
-        store_argv = [
-            "secret-tool",
-            "store",
-            "--label=NITC WiFi",
-            "service",
-            "nitc-wifi",
-            "username",
-            "alice",
-        ]
-        store_calls = credential_runner.find(store_argv)
-        self.assertEqual(len(store_calls), 1)
-        self.assertEqual(store_calls[0]["input_text"], "decrypted-pass")
-        self.assertEqual(store_calls[0]["as_user"], self.user)
-        # Full cleanup disabled/stopped units and reloaded, then full enable
-        # was not called for the new standard mode (bus unavailable -> symlink).
+        self.assertFalse(managed_hook.exists())
+        self.assertTrue(unmanaged_hook.exists())
+        self.assertEqual(credential_runner.calls, [])
         self.assertEqual(
             command_runner.argvs,
             [
@@ -1031,76 +1015,6 @@ class InstallerTests(unittest.TestCase):
                 ["systemctl", "daemon-reload"],
             ],
         )
-
-    # ------------------------------------------------------------------
-    # Uninstall
-    # ------------------------------------------------------------------
-    def test_remove_hooks_only_removes_managed_files(self):
-        hook_paths = installer._hook_paths(self.paths)
-        managed = hook_paths["nm"][0]
-        unmanaged = hook_paths["ifup"][0]
-        unrelated = self.paths.nm_dispatch_dir / "50-other"
-        for path in (managed, unmanaged, unrelated):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("#!/bin/sh\n", encoding="utf-8")
-        managed.write_text(
-            "#!/bin/sh\n# " + installer.HOOK_MARKER + "\n", encoding="utf-8"
-        )
-
-        removed = remove_hooks(self.paths)
-        self.assertEqual(removed, [managed])
-        self.assertFalse(managed.exists())
-        self.assertTrue(unmanaged.exists())
-        self.assertTrue(unrelated.exists())
-
-    def test_uninstall_full_removes_managed_artifacts_and_preserves_unmanaged_hook(self):
-        code, _out, err, _backend, _command_runner, _credentials = self.run_install(
-            self.full_options(), stdin_text="fullpass\n"
-        )
-        self.assertEqual(code, 0, err)
-        state_dir = self.paths.full_state_dir
-        state_dir.mkdir(parents=True, exist_ok=True)
-        (state_dir / "state.json").write_text("{}", encoding="utf-8")
-        unmanaged = self.paths.nm_dispatch_dir / "50-custom"
-        unmanaged.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
-
-        backend = FakeBackend("nmcli")
-        command_runner = RecordingRunner()
-        credential_runner = RecordingRunner(credential_handler)
-        out = []
-        err = []
-        code = perform_uninstall(
-            UninstallOptions(),
-            self.paths,
-            backend=backend,
-            command_runner=command_runner,
-            credential_runner=credential_runner,
-            out=out.append,
-            err=err.append,
-        )
-        self.assertEqual(code, 0, err)
-        self.assertEqual(err, [])
-        self.assertEqual(backend.available_calls, 1)
-        self.assertEqual(backend.deleted, [(DEFAULT_SSID, DEFAULT_PROFILE_NAME)])
-        self.assertIn(f"Removed Wi-Fi profile '{DEFAULT_PROFILE_NAME}'", "\n".join(out))
-        self.assertIn("NITC WiFi Auto Login was uninstalled.", "\n".join(out))
-
-        self.assertFalse(self.paths.config_path.exists())
-        self.assertFalse(self.paths.config_dir.exists())
-        self.assertFalse(self.paths.install_dir.exists())
-        self.assertFalse(self.paths.bin_path.exists())
-        self.assertFalse(self.paths.full_cred_path.exists())
-        self.assertFalse(state_dir.exists())
-        self.assertFalse((self.paths.systemd_system_dir / "nitc-wifi.service").exists())
-        self.assertFalse((self.paths.systemd_system_dir / "nitc-wifi.timer").exists())
-        self.assertFalse((self.paths.nm_dispatch_dir / "90-nitc-wifi").exists())
-        self.assertTrue(unmanaged.exists())
-        self.assertIn("50-custom", [p.name for p in self.paths.nm_dispatch_dir.iterdir()])
-
-        self.assertIn(["systemctl", "disable", "--now", "nitc-wifi.timer"], command_runner.argvs)
-        self.assertIn(["systemctl", "stop", "nitc-wifi.service"], command_runner.argvs)
-        self.assertIn(["systemctl", "daemon-reload"], command_runner.argvs)
-        self.assertEqual(credential_runner.calls, [])
 
     def test_uninstall_standard_removes_user_artifacts_and_clears_keyring(self):
         code, _out, err, _backend, _command_runner, _credentials = self.run_install(
@@ -1230,11 +1144,12 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(backend.available_calls, 0)
 
     def test_uninstall_backend_failure_warns_but_still_removes_install(self):
+        self.bus_available.return_value = True
         code, _out, err, _backend, _command_runner, _credentials = self.run_install(
-            self.full_options(), stdin_text="fullpass\n"
+            self.standard_options(), stdin_text="pw\n"
         )
         self.assertEqual(code, 0, err)
-        state_dir = self.paths.full_state_dir
+        state_dir = self.paths.user_state_dir(self.user)
         state_dir.mkdir(parents=True, exist_ok=True)
         (state_dir / "state.json").write_text("{}", encoding="utf-8")
 
@@ -1262,17 +1177,21 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("WARNING: the Wi-Fi profile could not be removed", message)
         self.assertIn("Uninstall finished with warnings", message)
         self.assertEqual(failing_backend.deleted, [(DEFAULT_SSID, DEFAULT_PROFILE_NAME)])
-        self.assertIn(
-            ["systemctl", "disable", "--now", "nitc-wifi.timer"],
+        self.assertEqual(
             command_runner.argvs,
+            [
+                ["systemctl", "--user", "disable", "--now", "nitc-wifi.timer"],
+                ["systemctl", "--user", "stop", "nitc-wifi.service"],
+                ["systemctl", "--user", "daemon-reload"],
+            ],
         )
-        self.assertTrue(any(argv[:2] == ["systemctl", "daemon-reload"] for argv in command_runner.argvs))
+        for _argv, kwargs in command_runner.calls:
+            self.assertEqual(kwargs["as_user"], self.user)
         # Everything else is still removed even though the profile could not be.
         self.assertFalse(self.paths.config_path.exists())
         self.assertFalse(self.paths.install_dir.exists())
-        self.assertFalse(self.paths.full_cred_path.exists())
         self.assertFalse(state_dir.exists())
-        self.assertFalse((self.paths.systemd_system_dir / "nitc-wifi.timer").exists())
+        self.assertFalse((self.paths.systemd_user_dir / "nitc-wifi.timer").exists())
         self.assertFalse((self.paths.nm_dispatch_dir / "90-nitc-wifi").exists())
 
     def test_uninstall_unavailable_backend_still_removes_standard_install(self):
@@ -1339,7 +1258,6 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaises(InstallError) as ctx:
                 enable_units(
                     self.paths,
-                    "full",
                     None,
                     skip_start=True,
                     runner=RecordingRunner(),
@@ -1350,56 +1268,14 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(InstallError) as ctx:
             enable_units(
                 self.paths,
-                "standard",
                 None,
                 skip_start=True,
                 runner=RecordingRunner(),
                 out=lambda _text: None,
             )
-        self.assertIn("Standard mode requires a target user", str(ctx.exception))
+        self.assertIn("A target Linux user is required", str(ctx.exception))
 
-        def fail_on(fragment):
-            def handler(argv, kwargs):
-                if fragment in argv:
-                    return CommandResult(1, "", "boom")
-                return CommandResult(0, "", "")
-
-            return RecordingRunner(handler)
-
-        with self.assertRaises(InstallError) as ctx:
-            enable_units(
-                self.paths,
-                "full",
-                None,
-                skip_start=True,
-                runner=fail_on("daemon-reload"),
-                out=lambda _text: None,
-            )
-        self.assertIn("daemon-reload failed", str(ctx.exception))
-
-        with self.assertRaises(InstallError) as ctx:
-            enable_units(
-                self.paths,
-                "full",
-                None,
-                skip_start=True,
-                runner=fail_on("enable"),
-                out=lambda _text: None,
-            )
-        self.assertIn("enable nitc-wifi.timer failed", str(ctx.exception))
-
-        with self.assertRaises(InstallError) as ctx:
-            enable_units(
-                self.paths,
-                "full",
-                None,
-                skip_start=False,
-                runner=fail_on("restart"),
-                out=lambda _text: None,
-            )
-        self.assertIn("restart nitc-wifi.timer failed", str(ctx.exception))
-
-    def test_enable_units_standard_falls_back_to_symlink_when_enable_fails(self):
+    def test_enable_units_falls_back_to_symlink_when_commands_fail(self):
         self.bus_available.return_value = True
 
         def handler(argv, kwargs):
@@ -1411,7 +1287,6 @@ class InstallerTests(unittest.TestCase):
         out = []
         enable_units(
             self.paths,
-            "standard",
             self.user,
             skip_start=False,
             runner=runner,
@@ -1428,13 +1303,68 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertIn("user systemd manager is not reachable", "\n".join(out))
 
+        # daemon-reload failure falls back without calling enable.
+        reload_paths = self.make_paths("fallback-reload")
+        reload_runner = RecordingRunner(
+            lambda argv, kwargs: CommandResult(1, "", "reload failed")
+        )
+        out = []
+        enable_units(
+            reload_paths,
+            self.user,
+            skip_start=False,
+            runner=reload_runner,
+            out=out.append,
+        )
+        self.assertTrue(
+            (
+                reload_paths.user_systemd_wants_dir(self.user) / "nitc-wifi.timer"
+            ).is_symlink()
+        )
+        self.assertEqual(
+            reload_runner.argvs,
+            [["systemctl", "--user", "daemon-reload"]],
+        )
+        self.assertIn("user systemd manager is not reachable", "\n".join(out))
+
+        # restart failure also falls back when skip_start is false.
+        restart_paths = self.make_paths("fallback-restart")
+        restart_runner = RecordingRunner(
+            lambda argv, kwargs: (
+                CommandResult(1, "", "restart failed")
+                if "restart" in argv
+                else CommandResult(0, "", "")
+            )
+        )
+        out = []
+        enable_units(
+            restart_paths,
+            self.user,
+            skip_start=False,
+            runner=restart_runner,
+            out=out.append,
+        )
+        self.assertTrue(
+            (
+                restart_paths.user_systemd_wants_dir(self.user) / "nitc-wifi.timer"
+            ).is_symlink()
+        )
+        self.assertEqual(
+            restart_runner.argvs,
+            [
+                ["systemctl", "--user", "daemon-reload"],
+                ["systemctl", "--user", "enable", "nitc-wifi.timer"],
+                ["systemctl", "--user", "restart", "nitc-wifi.timer"],
+            ],
+        )
+        self.assertIn("user systemd manager is not reachable", "\n".join(out))
+
         # skip_start suppresses the note on offline fallback.
         self.bus_available.return_value = False
         other_paths = self.make_paths("offline-skip")
         out = []
         enable_units(
             other_paths,
-            "standard",
             self.user,
             skip_start=True,
             runner=RecordingRunner(),
@@ -1444,7 +1374,6 @@ class InstallerTests(unittest.TestCase):
             (other_paths.user_systemd_wants_dir(self.user) / "nitc-wifi.timer").is_symlink()
         )
         self.assertEqual(out, [])
-
 
 if __name__ == "__main__":
     unittest.main()

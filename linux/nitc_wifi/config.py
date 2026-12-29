@@ -24,8 +24,6 @@ DEFAULT_PROFILE_NAME = "NitcWifi-MBH2_WiFi"
 DEFAULT_PORTAL_URL = "http://172.20.28.1:8002/index.php?zone=hostelzone"
 DEFAULT_POLL_MINUTES = 2
 DEFAULT_CONFIG_PATH = "/etc/nitc-wifi/config.json"
-DEFAULT_FULL_CRED_PATH = "/etc/credstore.encrypted/nitc-wifi.cred"
-DEFAULT_FULL_STATE_DIR = "/var/lib/nitc-wifi"
 
 
 class ConfigError(Exception):
@@ -39,8 +37,6 @@ class RuntimePaths:
     state_path: Path
     log_path: Path
     lock_path: Path
-    cred_path: Path
-    mode: str
     user: Optional[str] = None
 
 
@@ -48,12 +44,10 @@ def config_path() -> Path:
     return Path(os.environ.get("NITC_WIFI_CONFIG") or DEFAULT_CONFIG_PATH)
 
 
-def default_state_dir(mode: str, user: Optional[str] = None, config: Optional[dict] = None) -> Path:
+def default_state_dir(user: Optional[str] = None, config: Optional[dict] = None) -> Path:
     env_override = os.environ.get("NITC_WIFI_STATE_DIR")
     if env_override:
         return Path(env_override)
-    if mode == "full":
-        return Path(DEFAULT_FULL_STATE_DIR)
     if config:
         configured = config.get("StateDir")
         if configured:
@@ -67,36 +61,19 @@ def default_state_dir(mode: str, user: Optional[str] = None, config: Optional[di
     return Path(home) / ".local" / "state" / "nitc-wifi"
 
 
-def cred_path() -> Path:
-    return Path(os.environ.get("NITC_WIFI_CRED_FILE") or DEFAULT_FULL_CRED_PATH)
-
-
-def get_runtime_paths(mode: str, user: Optional[str] = None, config: Optional[dict] = None) -> RuntimePaths:
+def get_runtime_paths(
+    user: Optional[str] = None, config: Optional[dict] = None
+) -> RuntimePaths:
     cpath = config_path()
-    state_dir = default_state_dir(mode, user=user, config=config)
+    state_dir = default_state_dir(user=user, config=config)
     return RuntimePaths(
         config_path=cpath,
         state_dir=state_dir,
         state_path=state_dir / "state.json",
         log_path=state_dir / "nitc-wifi.log",
         lock_path=state_dir / "lock",
-        cred_path=cred_path(),
-        mode=mode,
         user=user,
     )
-
-
-def _as_bool(value: object, default: bool = False) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        if value.strip().lower() in ("true", "1", "yes", "on"):
-            return True
-        if value.strip().lower() in ("false", "0", "no", "off"):
-            return False
-    return default
 
 
 def _validate_portal_host(url: str) -> bool:
@@ -149,8 +126,6 @@ def load_config(path: Optional[Path | str] = None) -> dict:
     if not is_valid_http_url(probe_ip_url):
         probe_ip_url = DEFAULT_PROBE_IP_URL
 
-    active_connect = _as_bool(obj.get("ActiveConnect"), False)
-
     poll_minutes = DEFAULT_POLL_MINUTES
     raw_poll = obj.get("PollMinutes")
     if raw_poll is not None:
@@ -161,24 +136,17 @@ def load_config(path: Optional[Path | str] = None) -> dict:
         except (TypeError, ValueError):
             pass
 
-    mode = "standard"
-    raw_mode = obj.get("Mode")
-    if isinstance(raw_mode, str) and raw_mode.strip().lower() in ("standard", "full"):
-        mode = raw_mode.strip().lower()
-
     def text_field(name: str) -> str:
         value = obj.get(name)
         return "" if value is None else str(value)
 
     return {
         "Version": obj.get("Version", 1),
-        "Mode": mode,
         "Ssid": ssid,
         "ProfileName": profile_name,
         "PortalUrl": portal_url,
         "ProbeUrl": probe_url,
         "ProbeIpUrl": probe_ip_url,
-        "ActiveConnect": active_connect,
         "PollMinutes": poll_minutes,
         "Username": text_field("Username"),
         "TargetUser": text_field("TargetUser"),

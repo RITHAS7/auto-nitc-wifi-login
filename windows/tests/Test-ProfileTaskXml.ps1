@@ -40,7 +40,7 @@ Invoke-TestCase 'New-NitcWifiProfileXml' {
 Invoke-TestCase 'New-NitcWifiTaskXml' {
     $sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
     $installDir = 'C:\Users\Test & User\AppData\Local\NitcWifi'
-    $text = New-NitcWifiTaskXml -InstallDir $installDir -RunLevel 'Highest' -PollMinutes 5 -UserId $sid
+    $text = New-NitcWifiTaskXml -InstallDir $installDir -PollMinutes 5 -UserId $sid
     Assert-True ($text -is [string]) 'task xml returns string'
     $task = [xml]$text
     Assert-Equal 'Task' $task.DocumentElement.LocalName 'task root element'
@@ -54,7 +54,7 @@ Invoke-TestCase 'New-NitcWifiTaskXml' {
         Assert-Match '(?i)Wi-?Fi' $desc.InnerText 'Description mentions WiFi'
         Assert-Match '(?i)auto' $desc.InnerText 'Description mentions auto login'
     }
-    $taskCustom = [xml](New-NitcWifiTaskXml -InstallDir $installDir -RunLevel 'Limited' -PollMinutes 2 -UserId $sid -Ssid 'CampusNet')
+    $taskCustom = [xml](New-NitcWifiTaskXml -InstallDir $installDir -PollMinutes 2 -UserId $sid -Ssid 'CampusNet')
     $descCustom = Get-FirstNode $taskCustom 'Description'
     Assert-NotNull $descCustom 'custom Description present'
     if ($null -ne $descCustom) {
@@ -66,7 +66,7 @@ Invoke-TestCase 'New-NitcWifiTaskXml' {
     if ($null -ne $principal) {
         Assert-Equal $sid (Get-NodeText (Get-ChildNode $principal 'UserId')) 'principal UserId'
         Assert-Equal 'InteractiveToken' (Get-NodeText (Get-ChildNode $principal 'LogonType')) 'principal LogonType'
-        Assert-Equal 'HighestAvailable' (Get-NodeText (Get-ChildNode $principal 'RunLevel')) 'principal RunLevel Highest maps to HighestAvailable'
+        Assert-Equal 'LeastPrivilege' (Get-NodeText (Get-ChildNode $principal 'RunLevel')) 'principal RunLevel is LeastPrivilege'
     }
 
     Assert-NotNull (Get-FirstNode $task 'Triggers') 'Triggers present'
@@ -179,9 +179,9 @@ Invoke-TestCase 'New-NitcWifiTaskXml' {
     }
 
     # Default UserId and limited runlevel with poll minutes 2
-    $text2 = New-NitcWifiTaskXml -InstallDir 'C:\NitcWifi' -RunLevel 'Limited' -PollMinutes 2
+    $text2 = New-NitcWifiTaskXml -InstallDir 'C:\NitcWifi' -PollMinutes 2
     $task2 = [xml]$text2
-    Assert-Equal 'LeastPrivilege' (Get-NodeText (Get-FirstNode $task2 'RunLevel')) 'limited run level maps to LeastPrivilege'
+    Assert-Equal 'LeastPrivilege' (Get-NodeText (Get-FirstNode $task2 'RunLevel')) 'run level is LeastPrivilege'
     $time2 = Get-FirstNode $task2 'TimeTrigger'
     Assert-NotNull $time2 'TimeTrigger present in second xml'
     if ($null -ne $time2) {

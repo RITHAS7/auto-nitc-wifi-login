@@ -69,14 +69,6 @@ function ConvertTo-NitcXmlText {
     return $t
 }
 
-function ConvertTo-NitcCmdArg {
-    param([string]$Value)
-    if ($Value -eq $null) { return '' }
-    $v = [string]$Value
-    $v = [regex]::Replace($v, '[\r\n]+', ' ')
-    return $v.Replace('"', '\"')
-}
-
 function Initialize-NitcHttpTls {
     try {
         $current = [System.Net.ServicePointManager]::SecurityProtocol
@@ -524,22 +516,6 @@ function Get-NitcWifiPaths {
         LogDir = $logDir
         LogPath = (Join-Path $logDir 'nitc-wifi.log')
         TaskName = 'NitcWifi-AutoLogin'
-    }
-}
-
-<#
-.SYNOPSIS
-Returns $true when the current process is running elevated.
-#>
-function Test-IsElevated {
-    [CmdletBinding()]
-    param()
-    try {
-        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-        $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
-        return [bool]$principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
-    } catch {
-        return $false
     }
 }
 
@@ -1313,125 +1289,6 @@ function Get-WifiConnection {
 
 <#
 .SYNOPSIS
-Lists visible Wi-Fi SSIDs using netsh.
-#>
-function Get-VisibleSsids {
-    [CmdletBinding()]
-    param([string]$InterfaceAlias)
-    $ssids = New-Object System.Collections.ArrayList
-    try {
-        $netsh = Join-Path $env:SystemRoot 'System32\netsh.exe'
-        if (-not (Test-Path -LiteralPath $netsh)) { $netsh = 'netsh.exe' }
-        $argLine = 'wlan show networks mode=bssid'
-        if (-not [string]::IsNullOrWhiteSpace($InterfaceAlias)) {
-            $argLine = $argLine + ' interface="' + (ConvertTo-NitcCmdArg $InterfaceAlias) + '"'
-        }
-        # Launch netsh directly instead of using a native pipeline: under a
-        # caller's $ErrorActionPreference = 'Stop', any warning netsh writes to
-        # stderr would otherwise become a terminating error and discard stdout.
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $netsh
-        $psi.Arguments = $argLine
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.CreateNoWindow = $true
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        [void]$proc.Start()
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
-        if (-not $proc.WaitForExit(15000)) {
-            try { $proc.Kill() } catch { }
-            $proc.Dispose()
-            return @()
-        }
-        $exitCode = $proc.ExitCode
-        $proc.Dispose()
-        if ($exitCode -ne 0) { return @() }
-        $lines = New-Object System.Collections.ArrayList
-        foreach ($part in ($stdout -split '\r?\n')) {
-            [void]$lines.Add($part)
-        }
-        $rx = [regex]'^\s*SSID\s+\d+\s*:\s*(.*)$'
-        foreach ($line in $lines) {
-            $m = $rx.Match([string]$line)
-            if ($m.Success) {
-                $ssid = $m.Groups[1].Value.Trim()
-                if ($ssid -ne '') { [void]$ssids.Add($ssid) }
-            }
-        }
-    } catch {
-        return @()
-    }
-    return $ssids.ToArray()
-}
-
-<#
-.SYNOPSIS
-Connects to a Wi-Fi network using netsh and waits for the connection.
-#>
-function Connect-NitcWifi {
-    [CmdletBinding()]
-    param(
-        [string]$Ssid,
-        [string]$ProfileName = '',
-        [string]$InterfaceAlias,
-        [int]$TimeoutSec = 15
-    )
-    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = $Ssid }
-    $result = [ordered]@{
-        Connected = $false
-        Ssid = [string]$Ssid
-        Message = ''
-    }
-    try {
-        $netsh = Join-Path $env:SystemRoot 'System32\netsh.exe'
-        if (-not (Test-Path -LiteralPath $netsh)) { $netsh = 'netsh.exe' }
-        $argLine = 'wlan connect name="' + (ConvertTo-NitcCmdArg $ProfileName) + '" ssid="' + (ConvertTo-NitcCmdArg $Ssid) + '" interface="' + (ConvertTo-NitcCmdArg $InterfaceAlias) + '"'
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $netsh
-        $psi.Arguments = $argLine
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.CreateNoWindow = $true
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        [void]$proc.Start()
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
-        $proc.WaitForExit()
-        $exitCode = $proc.ExitCode
-        $proc.Dispose()
-    } catch {
-        $result.Message = Get-NitcErrorText $_.Exception
-        return [pscustomobject]$result
-    }
-    if ($exitCode -ne 0) {
-        $msg = [regex]::Replace(([string]$stdout + ' ' + [string]$stderr), '\s+', ' ').Trim()
-        if ([string]::IsNullOrWhiteSpace($msg)) { $msg = ('netsh failed with exit code ' + [string]$exitCode + '.') }
-        $result.Message = $msg
-        return [pscustomobject]$result
-    }
-    $deadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(0, $TimeoutSec))
-    while ($true) {
-        $conn = Get-WifiConnection -InterfaceAlias $InterfaceAlias
-        if ($conn -ne $null -and [string]$conn.Ssid -eq [string]$Ssid) {
-            $result.Connected = $true
-            $result.Ssid = [string]$conn.Ssid
-            $result.Message = 'Connected.'
-            return [pscustomobject]$result
-        }
-        if ([DateTime]::UtcNow -ge $deadline) { break }
-        Start-Sleep -Milliseconds 250
-    }
-    $result.Message = 'Timed out waiting to connect to ' + [string]$Ssid + '.'
-    return [pscustomobject]$result
-}
-
-<#
-.SYNOPSIS
 Builds an open WLANProfile XML string for the given SSID.
 #>
 function New-NitcWifiProfileXml {
@@ -1477,8 +1334,6 @@ function New-NitcWifiTaskXml {
     [CmdletBinding()]
     param(
         [string]$InstallDir,
-        [ValidateSet('Highest', 'Limited')]
-        [string]$RunLevel,
         [int]$PollMinutes,
         [string]$UserId = $null,
         [string]$Ssid = 'MBH2_WiFi'
@@ -1490,8 +1345,6 @@ function New-NitcWifiTaskXml {
             $UserId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
         }
     }
-    $runLevelXml = 'LeastPrivilege'
-    if ($RunLevel -eq 'Highest') { $runLevelXml = 'HighestAvailable' }
     $userIdXml = ConvertTo-NitcXmlText ([string]$UserId)
     $installDirText = [string]$InstallDir
     $installDirXml = ConvertTo-NitcXmlText $installDirText
@@ -1539,7 +1392,7 @@ function New-NitcWifiTaskXml {
     <Principal id="Author">
       <UserId>$userIdXml</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>$runLevelXml</RunLevel>
+      <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -1711,7 +1564,6 @@ function Write-NitcWifiLog {
 
 Export-ModuleMember -Function @(
     'Get-NitcWifiPaths',
-    'Test-IsElevated',
     'Test-AllowedPortalHost',
     'Get-HtmlForms',
     'Get-HtmlRedirect',
@@ -1722,8 +1574,6 @@ Export-ModuleMember -Function @(
     'Find-NitcPortal',
     'Get-WifiAdapter',
     'Get-WifiConnection',
-    'Get-VisibleSsids',
-    'Connect-NitcWifi',
     'New-NitcWifiProfileXml',
     'New-NitcWifiTaskXml',
     'Save-NitcWifiCredentials',

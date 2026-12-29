@@ -54,9 +54,6 @@ function Invoke-StatusReport {
     $probeIpUrl = [string](Get-StatusValue -Object $config -Name 'ProbeIpUrl' -Default '')
     if ([string]::IsNullOrWhiteSpace($probeUrl)) { $probeUrl = 'http://connectivitycheck.gstatic.com/generate_204' }
     if ([string]::IsNullOrWhiteSpace($probeIpUrl)) { $probeIpUrl = 'http://1.1.1.1/' }
-    $activeConnect = Get-StatusValue -Object $config -Name 'ActiveConnect' -Default $false
-    $activeText = 'disabled'
-    if ($activeConnect -eq $true -or [string]$activeConnect -ieq 'true') { $activeText = 'enabled' }
     $taskName = [string](Get-StatusValue -Object $config -Name 'TaskName' -Default '')
     if ([string]::IsNullOrWhiteSpace($taskName) -and $null -ne $paths.TaskName) { $taskName = [string]$paths.TaskName }
     if ([string]::IsNullOrWhiteSpace($taskName)) { $taskName = 'NitcWifi-AutoLogin' }
@@ -69,7 +66,6 @@ function Invoke-StatusReport {
         Write-Output ('Wi-Fi profile      : ' + $profileName)
     }
     Write-Output ('Portal URL         : ' + $portalUrl)
-    Write-Output ('Active connect     : ' + $activeText)
 
     $adapter = $null
     try { $adapter = Get-WifiAdapter } catch { $adapter = $null }

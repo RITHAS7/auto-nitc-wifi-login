@@ -121,22 +121,6 @@ class NetworkManagerBackendTests(unittest.TestCase):
         with mock.patch.object(backend, "get_interface", return_value=None):
             self.assertIsNone(backend.current_ssid())
 
-    def test_visible_ssids_escaping_dedupe_and_skip_dash(self):
-        backend = backends.NetworkManagerBackend()
-        rec = _Recorder(
-            lambda argv, timeout: ok(
-                "Campus\\:WiFi\ncampus\\:wifi\n--\n\nOther Net\n"
-            )
-        )
-        with mock.patch.object(backends, "_run", side_effect=rec):
-            self.assertEqual(backend.visible_ssids(), ["Campus:WiFi", "Other Net"])
-        self.assertEqual(
-            rec.calls[0][0],
-            ["nmcli", "-t", "-f", "SSID", "device", "wifi", "list", "--rescan", "yes"],
-        )
-        with mock.patch.object(backends, "_run", return_value=fail(1)):
-            self.assertEqual(backend.visible_ssids(), [])
-
     def test_create_profile_existing_modifies(self):
         backend = backends.NetworkManagerBackend("wlan0")
 
@@ -267,33 +251,6 @@ class NetworkManagerBackendTests(unittest.TestCase):
             with self.assertRaisesRegex(backends.BackendError, "busy"):
                 backend.delete_profile("Campus", "Campus")
 
-    def test_connect_paths(self):
-        backend = backends.NetworkManagerBackend()
-        with mock.patch.object(backend, "get_interface", return_value=None):
-            self.assertEqual(backend.connect("Campus", "P"), (False, "no Wi-Fi interface"))
-
-        rec = _Recorder(lambda argv, timeout: ok())
-        with mock.patch.object(backend, "get_interface", return_value="wlan0"), mock.patch.object(
-            backend, "current_ssid", return_value="Campus"
-        ), mock.patch.object(backends, "_run", side_effect=rec):
-            self.assertEqual(backend.connect("Campus", "P"), (True, ""))
-        self.assertEqual(
-            rec.calls[0][0], ["nmcli", "connection", "up", "P", "ifname", "wlan0"]
-        )
-
-        with mock.patch.object(backend, "get_interface", return_value="wlan0"), mock.patch.object(
-            backends, "_run", return_value=fail(1, stderr="up failed")
-        ):
-            self.assertEqual(backend.connect("Campus", "P"), (False, "up failed"))
-
-        with mock.patch.object(backend, "get_interface", return_value="wlan0"), mock.patch.object(
-            backends, "_run", return_value=ok()
-        ), mock.patch.object(backend, "current_ssid", return_value=None), mock.patch.object(
-            backends.time, "monotonic", side_effect=[0.0, 2.0]
-        ), mock.patch.object(backends.time, "sleep") as sleep:
-            self.assertEqual(backend.connect("Campus", "P", timeout=1), (False, "connection timed out"))
-            sleep.assert_not_called()
-
 
 class WpaSupplicantBackendTests(unittest.TestCase):
     def test_conf_path_default_and_env(self):
@@ -389,29 +346,6 @@ class WpaSupplicantBackendTests(unittest.TestCase):
                 self.assertIsNone(backend.current_ssid())
             with mock.patch.object(backends, "_run", return_value=ok("")):
                 self.assertIsNone(backend._status())
-
-    def test_visible_ssids_tabs_spaces_and_dedupe(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            backend = backends.WpaSupplicantBackend("wlan0", conf_path=Path(tmp) / "wpa.conf")
-
-            def handler(argv, timeout):
-                if "scan" in argv:
-                    return ok("OK\n")
-                return ok(
-                    "bssid / frequency / signal level / flags / ssid\n"
-                    "00:11:22:33:44:55\t2412\t-40\t[WPA2-PSK-CCMP][ESS]\tCampus WiFi\n"
-                    "00:11:22:33:44:66\t2412\t-50\t[ESS]\tcampus wifi\n"
-                    "00:11:22:33:44:77\t2437\t-60\t[ESS]\tOther Net\n"
-                    "00:11:22:33:44:88\t2437\t-70\t[ESS]\t--\n"
-                )
-
-            rec = _Recorder(handler)
-            with mock.patch.object(backends, "_run", side_effect=rec):
-                self.assertEqual(backend.visible_ssids(), ["Campus WiFi", "Other Net"])
-            self.assertIn("scan", rec.calls[0][0])
-            self.assertIn("scan_results", rec.calls[1][0])
-            with mock.patch.object(backends, "_run", return_value=fail(1)):
-                self.assertEqual(backend.visible_ssids(), [])
 
     def test_escape_ssid(self):
         self.assertEqual(
@@ -533,68 +467,6 @@ class WpaSupplicantBackendTests(unittest.TestCase):
             with mock.patch.object(backend, "get_interface", return_value=None):
                 self.assertTrue(backend.delete_profile("Campus", "Campus"))
             self.assertFalse(conf.exists())
-
-    def test_connect_paths(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            conf = Path(tmp) / "wpa.conf"
-            backend = backends.WpaSupplicantBackend(conf_path=conf)
-            with mock.patch.object(backend, "get_interface", return_value=None):
-                self.assertEqual(backend.connect("Campus", "P"), (False, "no Wi-Fi interface"))
-
-            backend = backends.WpaSupplicantBackend("wlan0", conf_path=conf)
-
-            def handler(argv, timeout):
-                if "list_networks" in argv:
-                    return ok(
-                        "Selected interface 'wlan0'\n"
-                        "network id / ssid / bssid / flags\n"
-                        "0\tCampus WiFi\tany\t[CURRENT]\n"
-                        "1\tOther\tany\n"
-                    )
-                return ok("OK\n")
-
-            rec = _Recorder(handler)
-            with mock.patch.object(backend, "current_ssid", return_value="Campus WiFi"), mock.patch.object(
-                backends, "_run", side_effect=rec
-            ):
-                self.assertEqual(backend.connect("Campus WiFi", "P"), (True, ""))
-            self.assertEqual(
-                rec.calls[1][0], ["wpa_cli", "-i", "wlan0", "select_network", "0"]
-            )
-
-            missing = _Recorder(
-                lambda argv, timeout: ok("network id / ssid / bssid / flags\n0\tOther\tany\n")
-            )
-            with mock.patch.object(backends, "_run", side_effect=missing):
-                self.assertEqual(backend.connect("Campus", "P"), (False, "network profile not found"))
-
-            with mock.patch.object(
-                backends, "_run", return_value=fail(1, stderr="list failed")
-            ):
-                self.assertEqual(backend.connect("Campus", "P"), (False, "list failed"))
-
-            def select_fail(argv, timeout):
-                if "list_networks" in argv:
-                    return ok("network id / ssid / bssid / flags\n0\tCampus\tany\n")
-                return ok("FAIL\n")
-
-            with mock.patch.object(backends, "_run", side_effect=select_fail):
-                ok_conn, reason = backend.connect("Campus", "P")
-                self.assertFalse(ok_conn)
-                self.assertIn("FAIL", reason)
-
-            def timeout_handler(argv, timeout):
-                if "list_networks" in argv:
-                    return ok("network id / ssid / bssid / flags\n0\tCampus\tany\n")
-                return ok("OK\n")
-
-            with mock.patch.object(backends, "_run", side_effect=timeout_handler), mock.patch.object(
-                backend, "current_ssid", return_value=None
-            ), mock.patch.object(
-                backends.time, "monotonic", side_effect=[0.0, 2.0]
-            ), mock.patch.object(backends.time, "sleep") as sleep:
-                self.assertEqual(backend.connect("Campus", "P", timeout=1), (False, "connection timed out"))
-                sleep.assert_not_called()
 
 
 class IwdBackendTests(unittest.TestCase):
@@ -718,28 +590,6 @@ class IwdBackendTests(unittest.TestCase):
         with mock.patch.object(backend, "get_interface", return_value=None):
             self.assertIsNone(backend.current_ssid())
 
-    def test_visible_ssids_multiple_spaces_and_dedupe(self):
-        backend = backends.IwdBackend("wlan0")
-        text = (
-            "                              Networks\n"
-            "----------------------------------------------------------------\n"
-            "Network name                      Security         Signal\n"
-            "----------------------------------------------------------------\n"
-            "> Campus WiFi                     open             ****\n"
-            "  campus wifi                     open             ***\n"
-            "Other Net                         psk              **\n"
-        )
-        with mock.patch.object(backends, "_run", return_value=ok(text)) as run:
-            self.assertEqual(backend.visible_ssids(), ["Campus WiFi", "Other Net"])
-        self.assertEqual(
-            run.call_args[0][0], ["iwctl", "station", "wlan0", "get-networks"]
-        )
-        with mock.patch.object(backends, "_run", return_value=fail(1)):
-            self.assertEqual(backend.visible_ssids(), [])
-        backend = backends.IwdBackend()
-        with mock.patch.object(backend, "get_interface", return_value=None):
-            self.assertEqual(backend.visible_ssids(), [])
-
     def test_create_profile_managed_and_marker_safety(self):
         with tempfile.TemporaryDirectory() as tmp:
             iwd_dir = Path(tmp) / "iwd"
@@ -789,32 +639,6 @@ class IwdBackendTests(unittest.TestCase):
             managed.write_text("# Managed by nitc-wifi\n[Security]\nOpen=true\n", encoding="utf-8")
             self.assertTrue(backend.delete_profile("Campus", "Campus"))
             self.assertFalse(managed.exists())
-
-    def test_connect_paths(self):
-        backend = backends.IwdBackend()
-        with mock.patch.object(backend, "get_interface", return_value=None):
-            self.assertEqual(backend.connect("Campus", "P"), (False, "no Wi-Fi interface"))
-
-        backend = backends.IwdBackend("wlan0")
-        rec = _Recorder(lambda argv, timeout: ok(""))
-        with mock.patch.object(backend, "current_ssid", return_value="Campus WiFi"), mock.patch.object(
-            backends, "_run", side_effect=rec
-        ):
-            self.assertEqual(backend.connect("Campus WiFi", "P"), (True, ""))
-        self.assertEqual(
-            rec.calls[0][0], ["iwctl", "station", "wlan0", "connect", "Campus WiFi"]
-        )
-
-        with mock.patch.object(backends, "_run", return_value=fail(1, stderr="connect failed")):
-            self.assertEqual(backend.connect("Campus", "P"), (False, "connect failed"))
-
-        with mock.patch.object(backends, "_run", return_value=ok()), mock.patch.object(
-            backend, "current_ssid", return_value=None
-        ), mock.patch.object(
-            backends.time, "monotonic", side_effect=[0.0, 2.0]
-        ), mock.patch.object(backends.time, "sleep") as sleep:
-            self.assertEqual(backend.connect("Campus", "P", timeout=1), (False, "connection timed out"))
-            sleep.assert_not_called()
 
 
 class DetectBackendTests(unittest.TestCase):

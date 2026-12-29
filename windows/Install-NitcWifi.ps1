@@ -8,9 +8,9 @@ stores the portal credentials encrypted with Windows DPAPI (current user),
 writes the configuration, registers a hidden per-user scheduled task and
 optionally starts it once.
 
-Run normally for Standard mode (Wi-Fi auto-connect profile + non-elevated task).
-Run from an administrator PowerShell for Full mode (elevated task that can also
-switch to the configured SSID automatically). Self-elevation is never attempted.
+The installer creates the Wi-Fi auto-connect profile, stores credentials for
+the current user and registers a hidden task that runs as the current user
+without administrator privileges. Self-elevation is never attempted.
 
 .PARAMETER Ssid
 SSID of the network to log in to. Defaults to MBH2_WiFi.
@@ -77,28 +77,6 @@ function Test-SecureStringEmpty {
     return $isEmpty
 }
 
-function Test-ElevatedSessionMatchesInteractiveUser {
-    # When UAC elevates with a different administrator account, the elevated
-    # process writes to that administrator's profile instead of the signed-in
-    # user's profile. Detect that before changing anything.
-    try {
-        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-        if ($null -eq $identity -or $null -eq $identity.User) { return $true }
-        $currentSid = $identity.User.Value
-        $computer = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
-        $interactiveName = ''
-        if ($null -ne $computer -and $null -ne $computer.UserName) {
-            $interactiveName = [string]$computer.UserName
-        }
-        if ([string]::IsNullOrWhiteSpace($interactiveName)) { return $true }
-        $account = New-Object System.Security.Principal.NTAccount($interactiveName)
-        $interactiveSid = $account.Translate([System.Security.Principal.SecurityIdentifier]).Value
-        return [string]::Equals($currentSid, $interactiveSid, [System.StringComparison]::OrdinalIgnoreCase)
-    } catch {
-        return $true
-    }
-}
-
 function Invoke-Netsh {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -161,7 +139,6 @@ try {
 
     $requiredCommands = @(
         'Get-NitcWifiPaths',
-        'Test-IsElevated',
         'Test-AllowedPortalHost',
         'New-NitcWifiProfileXml',
         'New-NitcWifiTaskXml',
@@ -213,23 +190,7 @@ try {
         }
     }
 
-    $isElevated = [bool](Test-IsElevated)
-    $runLevel = 'Limited'
-    if ($isElevated) { $runLevel = 'Highest' }
-
-    if ($isElevated) {
-        $modeName = 'Full (administrator / elevated)'
-    } else {
-        $modeName = 'Standard (non-admin / not elevated)'
-    }
-    Write-Host ("Mode: " + $modeName)
     Write-Host ("Install directory: " + $installDir)
-
-    if ($isElevated -and (-not (Test-ElevatedSessionMatchesInteractiveUser))) {
-        throw ('This elevated prompt is running as a different Windows account than the signed-in user. ' +
-               'That would install the task and credentials into the administrator account instead of yours. ' +
-               'Run install.cmd without "Run as administrator" for Standard mode, or sign in with the account that will use NITC WiFi and try again.')
-    }
 
     # The scheduled task launches run-hidden.vbs through Windows Script Host.
     if (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
@@ -284,11 +245,8 @@ try {
         }
     }
 
-    if ($previousHasConfig -and $previousActiveConnect -and (-not $isElevated)) {
-        Write-Host 'Note: the existing Full mode installation is being re-run without administrator rights; the task will be switched to Standard mode (Limited).' -ForegroundColor Yellow
-    }
-    if ($previousHasConfig -and (-not $previousActiveConnect) -and $isElevated) {
-        Write-Host 'Note: the existing Standard mode installation is being upgraded to Full mode (elevated task).'
+    if ($previousHasConfig -and $previousActiveConnect) {
+        Write-Host 'Note: removing legacy elevated task settings from an earlier version; the task will run as the current user without administrator rights.' -ForegroundColor Yellow
     }
 
     Write-Host ''
@@ -520,7 +478,6 @@ try {
         PortalUrl     = $effectivePortalUrl
         ProbeUrl      = $probeUrl
         ProbeIpUrl    = $probeIpUrl
-        ActiveConnect = $isElevated
         PollMinutes   = $effectivePollMinutes
         InstalledAt   = (Get-Date).ToUniversalTime().ToString('o')
         TaskName      = $taskName
@@ -616,14 +573,14 @@ try {
     # ------------------------------------------------------------------
     # Register the scheduled task.
     # ------------------------------------------------------------------
-    $taskXml = (@(New-NitcWifiTaskXml -InstallDir $installDir -RunLevel $runLevel -PollMinutes $effectivePollMinutes -Ssid $effectiveSsid) -join "`n")
+    $taskXml = (@(New-NitcWifiTaskXml -InstallDir $installDir -PollMinutes $effectivePollMinutes -Ssid $effectiveSsid) -join "`n")
     try {
         Register-ScheduledTask -TaskName $taskName -Xml $taskXml -Force -ErrorAction Stop | Out-Null
     } catch {
         $reason = ($_.Exception.Message -replace '\s+', ' ')
         throw ("Could not register the scheduled task '" + $taskName + "'. Task creation was denied, possibly by group policy, security software, or account permissions. Details: " + $reason)
     }
-    Write-Host ("Registered scheduled task '" + $taskName + "' (RunLevel " + $runLevel + ").")
+    Write-Host ("Registered scheduled task '" + $taskName + "'.")
 
     $taskStartNote = 'Skipped (-SkipTaskStart).'
     if (-not $SkipTaskStart) {
@@ -644,13 +601,11 @@ try {
     Write-Host '============================================================' -ForegroundColor Cyan
     Write-Host ' NITC WiFi Auto Login is installed' -ForegroundColor Green
     Write-Host '============================================================' -ForegroundColor Cyan
-    Write-Host ("  Mode              : " + $modeName)
     Write-Host ("  Configured SSID   : " + $effectiveSsid)
     Write-Host ("  Wi-Fi profile     : " + $profileName)
     Write-Host ("  Portal URL        : " + $effectivePortalUrl)
     Write-Host ("  Poll interval     : " + $effectivePollMinutes + " minute(s)")
     Write-Host ("  Task name         : " + $taskName)
-    Write-Host ("  Task run level    : " + $runLevel)
     Write-Host ("  Task first start  : " + $taskStartNote)
     Write-Host ("  Install directory : " + $installDir)
     Write-Host ("  Config file       : " + $paths.ConfigPath)
@@ -662,15 +617,8 @@ try {
     Write-Host ("  Uninstall   : " + (Join-Path $installDir 'Uninstall-NitcWifi.cmd'))
     Write-Host ''
     Write-Host 'Notes:'
-    if ($isElevated) {
-        Write-Host '  - Full mode: the task runs with highest privileges and can also switch to the configured Wi-Fi network when it is in range.'
-        Write-Host '  - Full mode requires Location services and "Let desktop apps access your location" to be enabled.'
-        Write-Host '    Open Settings > Privacy & security > Location, or run: start ms-settings:privacy-location'
-    } else {
-        Write-Host '  - Standard mode: Windows connects automatically using the Wi-Fi auto-connect profile; the task logs in once you are connected to the configured SSID.'
-        Write-Host '  - For Full mode (task can also switch to the configured SSID automatically), right-click install.cmd and choose "Run as administrator".'
-    }
-    Write-Host '  - The scheduled task runs hidden in the background. Run-Now.cmd tests a login immediately; Show-Status.cmd shows diagnostics.'
+    Write-Host '  - Windows connects automatically using the Wi-Fi auto-connect profile; the task logs in once you are connected to the configured SSID.'
+    Write-Host '  - The scheduled task runs hidden in the background as the current user. Run-Now.cmd tests a login immediately; Show-Status.cmd shows diagnostics.'
     Write-Host '  - Credentials are stored encrypted for this Windows user only (DPAPI). Re-run the installer to change them.'
     Write-Host ''
 

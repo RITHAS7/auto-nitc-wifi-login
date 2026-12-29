@@ -36,23 +36,9 @@ UNSET = object()
 class FakeBackend:
     name = "fake"
 
-    def __init__(
-        self,
-        interface=IFACE,
-        ssid=None,
-        visible=None,
-        connect_ok=True,
-        connect_reason="",
-        connect_exc=None,
-    ):
+    def __init__(self, interface=IFACE, ssid=None):
         self.interface = interface
         self.ssid = ssid
-        self.visible = list(visible or [])
-        self.connect_ok = connect_ok
-        self.connect_reason = connect_reason
-        self.connect_exc = connect_exc
-        self.visible_calls = []
-        self.connect_calls = []
 
     def available(self):
         return True
@@ -63,19 +49,6 @@ class FakeBackend:
     def current_ssid(self, interface=None):
         return self.ssid
 
-    def visible_ssids(self, interface=None):
-        self.visible_calls.append(interface)
-        return list(self.visible)
-
-    def connect(self, ssid, profile_name, interface=None, timeout=15):
-        self.connect_calls.append((ssid, profile_name, interface, timeout))
-        if self.connect_exc is not None:
-            raise self.connect_exc
-        if self.connect_ok:
-            self.ssid = ssid
-            return True, ""
-        return False, self.connect_reason
-
 
 class RunnerTestBase(unittest.TestCase):
     def setUp(self):
@@ -84,13 +57,11 @@ class RunnerTestBase(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.state_dir = self.root / "state"
         self.config_file = self.root / "config.json"
-        self.cred_file = self.root / "cred"
         env_patcher = mock.patch.dict(
             os.environ,
             {
                 "NITC_WIFI_CONFIG": str(self.config_file),
                 "NITC_WIFI_STATE_DIR": str(self.state_dir),
-                "NITC_WIFI_CRED_FILE": str(self.cred_file),
             },
         )
         env_patcher.start()
@@ -99,13 +70,11 @@ class RunnerTestBase(unittest.TestCase):
     def write_config(self, **overrides):
         cfg = {
             "Version": 1,
-            "Mode": "standard",
             "Ssid": TARGET,
             "ProfileName": PROFILE,
             "PortalUrl": PORTAL_URL,
             "ProbeUrl": PROBE_URL,
             "ProbeIpUrl": PROBE_IP_URL,
-            "ActiveConnect": False,
             "PollMinutes": 2,
             "Username": "student",
             "StateDir": "",
@@ -116,7 +85,6 @@ class RunnerTestBase(unittest.TestCase):
 
     def run_once(
         self,
-        mode=None,
         *,
         creds=("student", "secret"),
         cred_error=None,
@@ -216,7 +184,7 @@ class RunnerTestBase(unittest.TestCase):
                     )
                 )
 
-            code = runner.run(mode, out=out.append)
+            code = runner.run(out=out.append)
 
         return code, out, {
             "load_credentials": load_mock,
@@ -327,118 +295,31 @@ class RunnerFlowTests(RunnerTestBase):
         self.assertEqual(state["LastErrorKey"], "no-adapter")
         self.assertIsNotNone(state["LastErrorLoggedAt"])
 
-    def test_waiting_for_target_when_not_connected_and_active_connect_false(self):
-        for mode in ("standard", "full"):
-            with self.subTest(mode=mode):
-                state_dir = self.root / f"state-{mode}"
-                os.environ["NITC_WIFI_STATE_DIR"] = str(state_dir)
-                self.write_config(Mode=mode, ActiveConnect=False)
-                backend = FakeBackend(ssid="OtherWiFi", visible=[TARGET])
+    def test_waiting_for_target_when_not_connected(self):
+        self.write_config()
+        backend = FakeBackend(ssid="OtherWiFi")
 
-                code, out, mocks = self.run_once(mode=mode, backend=backend)
-                self.assertEqual(code, 0)
-                self.assertEqual(
-                    out,
-                    [f"NITC WiFi: waiting for {TARGET} (current: OtherWiFi)."],
-                )
-                self.assertEqual(backend.connect_calls, [])
-                self.assertEqual(backend.visible_calls, [])
-                self.assertEqual(mocks["probe"].call_count, 0)
-                state = self.read_state(state_dir)
-                self.assertEqual(state["LastStatus"], "NotConnected")
-                self.assertEqual(state["LastSsid"], "OtherWiFi")
-
-                log = self.log_text(state_dir)
-                self.assertEqual(
-                    log.count(f"Waiting for {TARGET} (current: OtherWiFi)."), 1
-                )
-
-                code2, out2, _ = self.run_once(
-                    mode=mode,
-                    backend=FakeBackend(ssid="OtherWiFi", visible=[TARGET]),
-                )
-                self.assertEqual(code2, 0)
-                self.assertEqual(out2, out)
-                log2 = self.log_text(state_dir)
-                self.assertEqual(log2, log)
-
-    def test_full_mode_active_connect_success_then_online(self):
-        ignored_state = self.root / "ignored-custom-state"
-        self.write_config(
-            Mode="full", ActiveConnect=True, StateDir=str(ignored_state)
-        )
-        backend = FakeBackend(ssid="OtherWiFi", visible=["Neighbour", "mbh2_wifi"])
-        code, out, mocks = self.run_once(
-            mode="full",
-            backend=backend,
-            probe={"Status": "Online", "PortalUrl": None, "Reason": "HTTP 204"},
-        )
+        code, out, mocks = self.run_once(backend=backend)
         self.assertEqual(code, 0)
-        self.assertEqual(out, [f"NITC WiFi: online on {TARGET}."])
         self.assertEqual(
-            backend.connect_calls, [(TARGET, PROFILE, IFACE, 15)]
+            out,
+            [f"NITC WiFi: waiting for {TARGET} (current: OtherWiFi)."],
         )
-        self.assertEqual(mocks["load_credentials"].call_args.args[0], "full")
-        self.assertEqual(mocks["probe"].call_args.args, (PROBE_URL, PROBE_IP_URL))
-        self.assertEqual(mocks["invoke_login"].call_count, 0)
-
-        state = self.read_state()
-        self.assertEqual(state["LastStatus"], "Online")
-        self.assertEqual(state["LastSsid"], TARGET)
-        log = self.log_text()
-        self.assertIn(f"Connecting to {TARGET} on {IFACE}.", log)
-        self.assertIn(f"Connected to {TARGET}.", log)
-        self.assertIn(f"Online on {TARGET}.", log)
-        self.assertTrue((self.state_dir / "state.json").exists())
-        self.assertTrue((self.state_dir / "lock").exists())
-        self.assertFalse(ignored_state.exists())
-
-    def test_full_mode_connect_failure_logs_dedup(self):
-        self.write_config(Mode="full", ActiveConnect=True)
-        for _ in range(2):
-            backend = FakeBackend(
-                ssid="OtherWiFi",
-                visible=[TARGET],
-                connect_ok=False,
-                connect_reason="connection timed out",
-            )
-            code, out, _ = self.run_once(mode="full", backend=backend)
-            self.assertEqual(code, 0)
-            self.assertEqual(
-                out,
-                [f"NITC WiFi: waiting for {TARGET} (current: OtherWiFi)."],
-            )
-            self.assertEqual(len(backend.connect_calls), 1)
-
-        log = self.log_text()
-        self.assertEqual(
-            log.count(f"Could not connect to {TARGET}: connection timed out"), 1
-        )
-        self.assertIn("[WARN]", log)
+        self.assertEqual(mocks["probe"].call_count, 0)
         state = self.read_state()
         self.assertEqual(state["LastStatus"], "NotConnected")
         self.assertEqual(state["LastSsid"], "OtherWiFi")
-        self.assertEqual(state["LastErrorKey"], "connect-failed")
-
-    def test_full_mode_target_not_visible_logs_not_in_range_dedup(self):
-        self.write_config(Mode="full", ActiveConnect=True)
-        for _ in range(2):
-            backend = FakeBackend(ssid="OtherWiFi", visible=["Neighbour"])
-            code, out, _ = self.run_once(mode="full", backend=backend)
-            self.assertEqual(code, 0)
-            self.assertEqual(
-                out,
-                [f"NITC WiFi: waiting for {TARGET} (current: OtherWiFi)."],
-            )
-            self.assertEqual(backend.connect_calls, [])
-            self.assertEqual(backend.visible_calls, [IFACE])
 
         log = self.log_text()
-        self.assertEqual(log.count(f"{TARGET} is not in range."), 1)
-        state = self.read_state()
-        self.assertEqual(state["LastStatus"], "NotConnected")
-        self.assertEqual(state["LastSsid"], "OtherWiFi")
-        self.assertEqual(state["LastErrorKey"], "ssid-not-visible")
+        self.assertEqual(
+            log.count(f"Waiting for {TARGET} (current: OtherWiFi)."), 1
+        )
+
+        code2, out2, _ = self.run_once(backend=FakeBackend(ssid="OtherWiFi"))
+        self.assertEqual(code2, 0)
+        self.assertEqual(out2, out)
+        log2 = self.log_text()
+        self.assertEqual(log2, log)
 
     def test_online_probe_sets_state_clears_error_and_logs_once(self):
         self.write_config()
@@ -460,9 +341,8 @@ class RunnerFlowTests(RunnerTestBase):
         self.assertEqual(out, [f"NITC WiFi: online on {TARGET}."])
         self.assertEqual(mocks["load_credentials"].call_count, 1)
         args = mocks["load_credentials"].call_args.args
-        self.assertEqual(args[0], "standard")
-        self.assertEqual(args[1]["Ssid"], TARGET)
-        self.assertEqual(str(args[2]), str(self.cred_file))
+        self.assertEqual(args[0]["Ssid"], TARGET)
+        self.assertEqual(len(args), 1)
         self.assertEqual(mocks["probe"].call_args.args, (PROBE_URL, PROBE_IP_URL))
         self.assertEqual(mocks["invoke_login"].call_count, 0)
 
@@ -785,36 +665,21 @@ class RunnerStateAndPathTests(RunnerTestBase):
         self.assertIn("No Wi-Fi adapter found.", log_path.read_text(encoding="utf-8"))
         self.assertFalse(self.state_dir.exists())
 
-    def test_full_mode_state_dir_defaults_to_var_and_env_override(self):
+    def test_env_state_dir_overrides_config(self):
         custom_state = self.root / "ignored-config-state"
-        with mock.patch.dict(os.environ, {"NITC_WIFI_STATE_DIR": ""}):
-            default_paths = get_runtime_paths(
-                "full", config={"StateDir": str(custom_state)}
-            )
-            self.assertEqual(default_paths.state_dir, Path("/var/lib/nitc-wifi"))
-            self.assertEqual(
-                default_paths.state_path,
-                Path("/var/lib/nitc-wifi/state.json"),
-            )
-
-        full_state = self.root / "full-state"
-        self.write_config(
-            Mode="full", ActiveConnect=False, StateDir=str(custom_state)
-        )
-        with mock.patch.dict(os.environ, {"NITC_WIFI_STATE_DIR": str(full_state)}):
-            code, out, _ = self.run_once(
-                mode="full", backend=FakeBackend(ssid="OtherWiFi")
-            )
+        env_state = self.root / "env-state"
+        self.write_config(StateDir=str(custom_state))
+        with mock.patch.dict(os.environ, {"NITC_WIFI_STATE_DIR": str(env_state)}):
+            code, out, _ = self.run_once(backend=FakeBackend(ssid="OtherWiFi"))
         self.assertEqual(code, 0)
         self.assertEqual(
             out, [f"NITC WiFi: waiting for {TARGET} (current: OtherWiFi)."]
         )
-        self.assertTrue((full_state / "lock").exists())
-        self.assertTrue((full_state / "state.json").exists())
-        self.assertTrue((full_state / "nitc-wifi.log").exists())
+        self.assertTrue((env_state / "lock").exists())
+        self.assertTrue((env_state / "state.json").exists())
+        self.assertTrue((env_state / "nitc-wifi.log").exists())
         self.assertFalse(custom_state.exists())
-        self.assertEqual(self.read_state(full_state)["LastStatus"], "NotConnected")
-
+        self.assertEqual(self.read_state(env_state)["LastStatus"], "NotConnected")
 
 if __name__ == "__main__":
     unittest.main()

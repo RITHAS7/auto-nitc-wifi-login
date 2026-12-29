@@ -24,8 +24,8 @@ released under the MIT License (see [`../LICENSE`](../LICENSE)).
   required. The app is a single self-contained Perl script using tools that
   ship with macOS.
 - Adds `MBH2_WiFi` as a preferred open Wi-Fi network so macOS joins it
-  automatically when in range. Unlike the Windows/Linux Full modes, it does not
-  actively switch the Wi-Fi adapter away from another network.
+  automatically when in range; it does not actively switch the Wi-Fi adapter
+  away from another network.
 - A per-user LaunchAgent runs checks at login, when the network configuration
   changes, and every 30 seconds by default.
 - Handles generic HTML login forms, cookies, meta/JavaScript redirects, terms
@@ -37,8 +37,8 @@ released under the MIT License (see [`../LICENSE`](../LICENSE)).
   never written to config, state, logs, or a command line.
 - Remembers the portal's TLS certificate on first sign-in and refuses to send
   the password later over plain HTTP or to a different certificate.
-- Runs entirely as the normal user: single per-user mode, no sudo, no root
-  service. State, logs, config, and the installed app live in `~/.nitc-wifi`.
+- Runs entirely as the normal user: no sudo and no root service. State, logs,
+  config, and the installed app live in `~/.nitc-wifi`.
 
 ## Requirements
 
@@ -151,14 +151,15 @@ executed directly during development. The app refuses to run as root.
 - **Language and packaging:** a single self-contained Perl script rather than a
   PowerShell module or Python package; no build step and no installed Python
   runtime dependency.
-- **Privilege model:** one per-user mode with no sudo/root/elevated task. There
-  is no Full mode and no active Wi-Fi adapter switching; macOS's saved preferred
-  network handles auto-join.
-- **Credentials:** macOS login Keychain instead of Windows DPAPI, libsecret, or
-  `systemd-creds`.
+- **Privilege model:** every background check runs as the normal user with no
+  sudo, root, or elevated task. No implementation actively switches Wi-Fi
+  adapters; each relies on the operating system's saved preferred network to
+  handle auto-join.
+- **Credentials:** macOS login Keychain, compared with Windows DPAPI and Linux
+  libsecret.
 - **Triggers and polling:** per-user LaunchAgent watching SystemConfiguration
   paths plus a 30-second timer, compared with the Windows Scheduled Task and
-  Linux systemd timer/network hooks (both default to 2 minutes).
+  Linux systemd user timer (both default to 2 minutes).
 - **Portal compatibility:** adds FortiGate login handling and portal TLS
   certificate pinning.
 - **Hidden SSID handling:** explicitly restricts trusted portal hosts when
@@ -210,7 +211,7 @@ of the one used by the Windows and Linux test suites.
   HTTPS portal; credentials are only protected at rest and against a changed
   HTTPS certificate once pinned, not from local network interception or malware
   running as your user.
-- The app has no root mode and should always be run as your normal user.
+- The app runs as your normal user and should never be run as root.
 - The mock portal contains only fake test credentials. Never commit real
   credentials, config, state, or logs.
 - The software is provided "as is", without warranty of any kind; see

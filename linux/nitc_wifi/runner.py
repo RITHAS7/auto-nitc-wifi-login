@@ -5,7 +5,7 @@ from __future__ import annotations
 import fcntl
 import os
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable
 
 from . import portal as portal_module
 from .backends import BackendError, detect_backend, get_interface_addresses
@@ -80,7 +80,6 @@ def _safe_ssid(backend, iface) -> str:
 
 
 def _run_flow(
-    mode: str,
     config: dict,
     paths,
     state: dict,
@@ -100,57 +99,6 @@ def _run_flow(
 
     current_ssid = _safe_ssid(backend, iface)
     on_target = bool(current_ssid) and current_ssid == target_ssid
-
-    if not on_target:
-        if mode == "full" and config.get("ActiveConnect"):
-            visible = []
-            try:
-                visible = list(backend.visible_ssids(iface) or [])
-            except Exception:
-                visible = []
-            seen_target = any(
-                str(candidate).casefold() == target_ssid.casefold()
-                for candidate in visible
-                if candidate is not None
-            )
-            if seen_target:
-                write_log(log_path, "INFO", f"Connecting to {target_ssid} on {iface}.")
-                connect_result = (False, "connection timed out")
-                try:
-                    connect_result = backend.connect(
-                        target_ssid,
-                        str(config.get("ProfileName", target_ssid)),
-                        iface,
-                        timeout=15,
-                    )
-                except Exception as exc:
-                    connect_result = (False, redact_text(exc) or "connection timed out")
-                ok = bool(connect_result[0]) if connect_result else False
-                reason = ""
-                if connect_result and len(connect_result) > 1:
-                    reason = redact_text(connect_result[1])
-                if ok:
-                    write_log(log_path, "INFO", f"Connected to {target_ssid}.")
-                else:
-                    write_dedup_log(
-                        log_path,
-                        state,
-                        "WARN",
-                        f"Could not connect to {target_ssid}: {reason or 'connection timed out'}",
-                        "connect-failed",
-                        15,
-                    )
-                current_ssid = _safe_ssid(backend, iface)
-                on_target = bool(current_ssid) and current_ssid == target_ssid
-            else:
-                write_dedup_log(
-                    log_path,
-                    state,
-                    "WARN",
-                    f"{target_ssid} is not in range.",
-                    "ssid-not-visible",
-                    15,
-                )
 
     if not on_target:
         current_display = current_ssid if current_ssid else "none"
@@ -292,40 +240,20 @@ def _run_flow(
     return f"NITC WiFi: login failed: {message}", 1
 
 
-def _configured_mode_from_file(path: Path) -> Optional[str]:
-    try:
-        raw = path.read_text(encoding="utf-8")
-        import json
-
-        obj = json.loads(raw)
-        if isinstance(obj, dict):
-            mode = str(obj.get("Mode", "")).strip().lower()
-            if mode in ("standard", "full"):
-                return mode
-    except Exception:
-        pass
-    return None
-
-
 def run(
-    mode: Optional[str] = None,
     *,
     out: Callable[[str], None] = print,
 ) -> int:
     cpath = config_path()
-    requested_mode = mode if mode in ("standard", "full") else None
-    # Load configuration first so a custom StateDir (for Standard mode) is
-    # respected by the lock file.
+    # Load configuration first so a custom StateDir is respected by the lock file.
     try:
         config = load_config(cpath)
     except Exception as exc:
-        fallback_mode = requested_mode or _configured_mode_from_file(cpath) or "standard"
-        fallback_paths = get_runtime_paths(fallback_mode)
+        fallback_paths = get_runtime_paths()
         write_log(fallback_paths.log_path, "ERROR", "Configuration error: " + redact_text(exc))
         out("NITC WiFi: configuration error.")
         return 1
-    effective_mode = requested_mode or str(config.get("Mode") or "standard")
-    paths = get_runtime_paths(effective_mode, config=config)
+    paths = get_runtime_paths(config=config)
     lock_handle = acquire_lock(paths.lock_path)
     if lock_handle is None:
         out("NITC WiFi: another run is already in progress.")
@@ -336,7 +264,7 @@ def run(
     status_line = "NITC WiFi: unexpected error."
     try:
         try:
-            username, password = load_credentials(effective_mode, config, paths.cred_path)
+            username, password = load_credentials(config)
         except CredentialError as exc:
             write_log(paths.log_path, "ERROR", "Credential error: " + redact_text(exc))
             out("NITC WiFi: credential error.")
@@ -353,7 +281,7 @@ def run(
             return 1
         state = read_state(paths.state_path)
         status_line, exit_code = _run_flow(
-            effective_mode, config, paths, state, backend, username, password
+            config, paths, state, backend, username, password
         )
     except Exception as exc:
         write_log(paths.log_path, "ERROR", "Unexpected error: " + redact_text(exc))

@@ -13,7 +13,6 @@ import ipaddress
 import os
 import re
 import struct
-import time
 from pathlib import Path
 from typing import Optional
 
@@ -197,29 +196,6 @@ class NetworkManagerBackend:
                 return None
         return None
 
-    def visible_ssids(self, interface: Optional[str] = None) -> list[str]:
-        res = _run(
-            ["nmcli", "-t", "-f", "SSID", "device", "wifi", "list", "--rescan", "yes"],
-            timeout=20,
-        )
-        if not res.ok:
-            return []
-        results: list[str] = []
-        seen: set[str] = set()
-        for line in split_lines(res.stdout):
-            if not line.strip():
-                continue
-            fields = _nmcli_split(line)
-            ssid = fields[0].strip() if fields else ""
-            if not ssid or ssid == "--":
-                continue
-            key = ssid.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            results.append(ssid)
-        return results
-
     def create_profile(self, ssid: str, profile_name: str, interface: Optional[str] = None) -> None:
         iface = interface or self.get_interface() or "*"
         names = self._connection_names()
@@ -283,27 +259,6 @@ class NetworkManagerBackend:
         if not res.ok:
             raise BackendError(res.output or f"nmcli could not delete profile '{profile_name}'.")
         return True
-
-    def connect(self, ssid: str, profile_name: str, interface: Optional[str] = None, timeout: int = 15) -> tuple[bool, str]:
-        iface = interface or self.get_interface()
-        if not iface:
-            return False, "no Wi-Fi interface"
-        res = _run(
-            ["nmcli", "connection", "up", profile_name, "ifname", iface],
-            timeout=max(5, timeout),
-        )
-        if not res.ok:
-            return False, res.output or "connection failed"
-        deadline = time.monotonic() + max(1, timeout)
-        while time.monotonic() < deadline:
-            current = self.current_ssid(iface)
-            if current == ssid:
-                return True, ""
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.5, remaining))
-        return False, "connection timed out"
 
 
 class WpaSupplicantBackend:
@@ -407,34 +362,6 @@ class WpaSupplicantBackend:
         ssid = status.get("ssid", "")
         return ssid or None
 
-    def visible_ssids(self, interface: Optional[str] = None) -> list[str]:
-        self._run_wpa(["scan"], timeout=10, interface=interface)
-        res = self._run_wpa(["scan_results"], timeout=10, interface=interface)
-        if not res.ok:
-            return []
-        results: list[str] = []
-        seen: set[str] = set()
-        for line in split_lines(res.stdout):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.lower().startswith("bssid /") or stripped.lower().startswith("bssid\t"):
-                continue
-            if "\t" in line:
-                fields = line.split("\t")
-                ssid = fields[-1].strip()
-            else:
-                fields = line.split(None, 4)
-                ssid = fields[4].strip() if len(fields) >= 5 else ""
-            if not ssid or ssid == "--":
-                continue
-            key = ssid.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            results.append(ssid)
-        return results
-
     @staticmethod
     def _escape_ssid(ssid: str) -> str:
         return str(ssid).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "").replace("\r", "")
@@ -507,45 +434,6 @@ class WpaSupplicantBackend:
         if iface:
             self._run_wpa(["reconfigure"], timeout=8, interface=iface)
         return True
-
-    def connect(self, ssid: str, profile_name: str, interface: Optional[str] = None, timeout: int = 15) -> tuple[bool, str]:
-        iface = interface or self.get_interface()
-        if not iface:
-            return False, "no Wi-Fi interface"
-        res = self._run_wpa(["list_networks"], timeout=8, interface=iface)
-        if not res.ok:
-            return False, res.output or "could not list networks"
-        network_id = None
-        for line in split_lines(res.stdout):
-            stripped = line.strip()
-            if not stripped or stripped.lower().startswith("network id"):
-                continue
-            if "\t" in line:
-                fields = line.split("\t")
-            else:
-                fields = stripped.split(None, 1)
-            if len(fields) >= 2:
-                try:
-                    int(fields[0].strip())
-                except ValueError:
-                    continue
-                if fields[1].strip() == ssid:
-                    network_id = fields[0].strip()
-                    break
-        if network_id is None:
-            return False, "network profile not found"
-        res = self._run_wpa(["select_network", network_id], timeout=8, interface=iface)
-        if not res.ok or "FAIL" in (res.stdout or "").upper():
-            return False, res.output or "select_network failed"
-        deadline = time.monotonic() + max(1, timeout)
-        while time.monotonic() < deadline:
-            if self.current_ssid(iface) == ssid:
-                return True, ""
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.5, remaining))
-        return False, "connection timed out"
 
 
 def _iwd_profile_filename(ssid: str) -> str:
@@ -656,41 +544,6 @@ class IwdBackend:
             return None
         return value
 
-    def visible_ssids(self, interface: Optional[str] = None) -> list[str]:
-        iface = interface or self.get_interface()
-        if not iface:
-            return []
-        res = _run(["iwctl", "station", iface, "get-networks"], timeout=20)
-        if not res.ok:
-            return []
-        results: list[str] = []
-        seen: set[str] = set()
-        header_seen = False
-        for line in split_lines(res.stdout):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            low = stripped.lower()
-            if low == "networks" or set(stripped) <= {"-"}:
-                continue
-            if "network name" in low and "security" in low:
-                header_seen = True
-                continue
-            if not header_seen and "network name" not in low:
-                continue
-            cleaned_line = stripped.lstrip("> ").strip()
-            parts = [part.strip() for part in re.split(r"\s{2,}", cleaned_line) if part.strip()]
-            if not parts:
-                continue
-            ssid = parts[0]
-            if not ssid or ssid.lower() in ("network name",):
-                continue
-            key = ssid.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            results.append(ssid)
-        return results
 
     def create_profile(self, ssid: str, profile_name: str, interface: Optional[str] = None) -> None:
         self.iwd_dir.mkdir(parents=True, exist_ok=True)
@@ -734,23 +587,6 @@ class IwdBackend:
         except OSError:
             return False
         return True
-
-    def connect(self, ssid: str, profile_name: str, interface: Optional[str] = None, timeout: int = 15) -> tuple[bool, str]:
-        iface = interface or self.get_interface()
-        if not iface:
-            return False, "no Wi-Fi interface"
-        res = _run(["iwctl", "station", iface, "connect", ssid], timeout=max(5, timeout))
-        if not res.ok:
-            return False, res.output or "connection failed"
-        deadline = time.monotonic() + max(1, timeout)
-        while time.monotonic() < deadline:
-            if self.current_ssid(iface) == ssid:
-                return True, ""
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.5, remaining))
-        return False, "connection timed out"
 
 
 def detect_backend(

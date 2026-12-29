@@ -1,4 +1,4 @@
-"""CLI tests using temporary config/state/credential paths and mocked root checks."""
+"""CLI tests using temporary config/state paths and mocked root checks."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from unittest import mock
 
 from nitc_wifi import __version__, cli
 from nitc_wifi import config as config_module
-from nitc_wifi.config import DEFAULT_PORTAL_URL, DEFAULT_PROFILE_NAME, DEFAULT_SSID
+from nitc_wifi.config import DEFAULT_PORTAL_URL
 
 
 class CliTests(unittest.TestCase):
@@ -24,7 +24,6 @@ class CliTests(unittest.TestCase):
         base = Path(self.tmp.name)
         self.config_file = base / "etc" / "nitc-wifi" / "config.json"
         self.state_dir = base / "state"
-        self.cred_file = base / "credstore" / "nitc-wifi.cred"
         self.install_root = base / "install-root"
 
         env_patch = mock.patch.dict(
@@ -32,7 +31,6 @@ class CliTests(unittest.TestCase):
             {
                 "NITC_WIFI_CONFIG": str(self.config_file),
                 "NITC_WIFI_STATE_DIR": str(self.state_dir),
-                "NITC_WIFI_CRED_FILE": str(self.cred_file),
                 "NITC_WIFI_INSTALL_ROOT": str(self.install_root),
             },
             clear=False,
@@ -40,22 +38,20 @@ class CliTests(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
 
-    def config_data(self, mode="standard", **overrides):
+    def config_data(self, **overrides):
         data = {
             "Version": 1,
-            "Mode": mode,
             "Ssid": "CampusNet",
             "ProfileName": "CampusProfile",
             "PortalUrl": DEFAULT_PORTAL_URL,
             "ProbeUrl": "http://connectivitycheck.gstatic.com/generate_204",
             "ProbeIpUrl": "http://1.1.1.1/",
-            "ActiveConnect": mode == "full",
             "PollMinutes": 5,
             "Username": "alice",
-            "TargetUser": "" if mode == "full" else "bob",
+            "TargetUser": "bob",
             "Interface": "wlan0",
             "Backend": "nmcli",
-            "StateDir": "" if mode == "full" else "/home/bob/.local/state/nitc-wifi",
+            "StateDir": "/home/bob/.local/state/nitc-wifi",
             "InstalledAt": "2026-01-02T03:04:05.000000Z",
         }
         data.update(overrides)
@@ -83,7 +79,6 @@ class CliTests(unittest.TestCase):
         self.assertEqual(args.command, "install")
         self.assertIs(args.func, cli._cmd_install)
         for name in (
-            "mode",
             "user",
             "ssid",
             "profile_name",
@@ -100,12 +95,11 @@ class CliTests(unittest.TestCase):
             "skip_start",
         ):
             self.assertFalse(getattr(args, name), name)
+        self.assertFalse(hasattr(args, "mode"))
 
         args = parser.parse_args(
             [
                 "install",
-                "--mode",
-                "full",
                 "--user",
                 "bob",
                 "--ssid",
@@ -126,7 +120,6 @@ class CliTests(unittest.TestCase):
                 "--skip-start",
             ]
         )
-        self.assertEqual(args.mode, "full")
         self.assertEqual(args.user, "bob")
         self.assertEqual(args.ssid, "MyWiFi")
         self.assertEqual(args.profile_name, "MyProfile")
@@ -141,18 +134,13 @@ class CliTests(unittest.TestCase):
 
         args = parser.parse_args(["status"])
         self.assertIs(args.func, cli._cmd_status)
-        self.assertIsNone(args.mode)
         self.assertFalse(args.json)
 
-        args = parser.parse_args(["status", "--mode", "full", "--json"])
-        self.assertEqual(args.mode, "full")
+        args = parser.parse_args(["status", "--json"])
         self.assertTrue(args.json)
 
         args = parser.parse_args(["run"])
         self.assertIs(args.func, cli._cmd_run)
-        self.assertIsNone(args.mode)
-        args = parser.parse_args(["run", "--mode", "standard"])
-        self.assertEqual(args.mode, "standard")
 
         args = parser.parse_args(["uninstall"])
         self.assertIs(args.func, cli._cmd_uninstall)
@@ -160,13 +148,13 @@ class CliTests(unittest.TestCase):
         args = parser.parse_args(["uninstall", "--user", "bob"])
         self.assertEqual(args.user, "bob")
 
-    def test_parser_rejects_invalid_choices_and_types(self):
+    def test_parser_rejects_invalid_arguments_and_types(self):
         parser = cli.build_parser()
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             with self.assertRaises(SystemExit) as ctx:
-                parser.parse_args(["status", "--mode", "bogus"])
+                parser.parse_args(["status", "--mode", "standard"])
         self.assertNotEqual(ctx.exception.code, 0)
-        self.assertIn("invalid choice", stderr.getvalue())
+        self.assertIn("unrecognized arguments", stderr.getvalue())
 
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as ctx:
@@ -183,7 +171,7 @@ class CliTests(unittest.TestCase):
     # Status payload / rendering
     # ------------------------------------------------------------------
     def test_status_payload_missing_config_and_config_error(self):
-        code, payload = cli._status_payload("", self.config_file)
+        code, payload = cli._status_payload(self.config_file)
         self.assertEqual(code, 1)
         self.assertEqual(
             payload,
@@ -192,14 +180,14 @@ class CliTests(unittest.TestCase):
 
         self.config_file.parent.mkdir(parents=True, exist_ok=True)
         self.config_file.write_text("{not json", encoding="utf-8")
-        code, payload = cli._status_payload("", self.config_file)
+        code, payload = cli._status_payload(self.config_file)
         self.assertEqual(code, 1)
         self.assertFalse(payload["Installed"])
         self.assertEqual(payload["ConfigFile"], str(self.config_file))
         self.assertIn("not valid JSON", payload["Error"])
 
-    def test_status_payload_standard_with_state_and_mode_override(self):
-        self.write_config(self.config_data("standard"))
+    def test_status_payload_standard_with_state(self):
+        self.write_config(self.config_data())
         state_path = self.write_state(
             {
                 "LastStatus": "Online",
@@ -211,27 +199,25 @@ class CliTests(unittest.TestCase):
                 "UpdatedAt": "2026-01-03T04:07:08.000000Z",
             }
         )
-        code, payload = cli._status_payload("", self.config_file)
+        code, payload = cli._status_payload(self.config_file)
         self.assertEqual(code, 0)
         self.assertTrue(payload["Installed"])
         self.assertEqual(payload["ConfigFile"], str(self.config_file))
-        self.assertEqual(payload["Mode"], "standard")
-        self.assertEqual(payload["ConfiguredMode"], "standard")
         self.assertEqual(payload["Ssid"], "CampusNet")
         self.assertEqual(payload["ProfileName"], "CampusProfile")
         self.assertEqual(payload["Backend"], "nmcli")
         self.assertEqual(payload["Interface"], "wlan0")
         self.assertEqual(payload["PortalUrl"], DEFAULT_PORTAL_URL)
-        self.assertEqual(payload["ProbeUrl"], "http://connectivitycheck.gstatic.com/generate_204")
+        self.assertEqual(
+            payload["ProbeUrl"], "http://connectivitycheck.gstatic.com/generate_204"
+        )
         self.assertEqual(payload["ProbeIpUrl"], "http://1.1.1.1/")
         self.assertEqual(payload["PollMinutes"], 5)
-        self.assertFalse(payload["ActiveConnect"])
         self.assertEqual(payload["Username"], "alice")
         self.assertEqual(payload["TargetUser"], "bob")
         self.assertEqual(payload["StateDir"], str(self.state_dir))
         self.assertEqual(payload["StatePath"], str(state_path))
         self.assertEqual(payload["LogPath"], str(self.state_dir / "nitc-wifi.log"))
-        self.assertIsNone(payload["CredentialPath"])
         self.assertEqual(
             payload["Credentials"],
             "desktop keyring (service nitc-wifi, username alice)",
@@ -239,44 +225,15 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["InstalledAt"], "2026-01-02T03:04:05.000000Z")
         self.assertEqual(payload["LastStatus"], "Online")
         self.assertEqual(payload["LastSsid"], "CampusNet")
-        self.assertEqual(payload["LearnedPortalUrl"], "http://172.20.28.1:8002/learned")
+        self.assertEqual(
+            payload["LearnedPortalUrl"], "http://172.20.28.1:8002/learned"
+        )
         self.assertEqual(payload["LastErrorKey"], "login_failed")
         self.assertEqual(payload["LastErrorLoggedAt"], "2026-01-03T04:05:06.000000Z")
         self.assertEqual(payload["LastSignedInAt"], "2026-01-03T04:06:07.000000Z")
         self.assertEqual(payload["UpdatedAt"], "2026-01-03T04:07:08.000000Z")
-
-        # Explicit mode override reports full-mode paths/credentials.
-        code, payload = cli._status_payload("full", self.config_file)
-        self.assertEqual(code, 0)
-        self.assertEqual(payload["Mode"], "full")
-        self.assertEqual(payload["ConfiguredMode"], "standard")
-        self.assertEqual(payload["CredentialPath"], str(self.cred_file))
-        self.assertIn("missing", payload["Credentials"])
-        self.assertIn(str(self.cred_file), payload["Credentials"])
-
-        self.cred_file.parent.mkdir(parents=True, exist_ok=True)
-        self.cred_file.write_text("ciphertext", encoding="utf-8")
-        code, payload = cli._status_payload("full", self.config_file)
-        self.assertEqual(code, 0)
-        self.assertIn("systemd-creds file present", payload["Credentials"])
-
-    def test_status_payload_full_config_reports_present_credentials(self):
-        self.write_config(self.config_data("full"))
-        self.cred_file.parent.mkdir(parents=True, exist_ok=True)
-        self.cred_file.write_text("ciphertext", encoding="utf-8")
-        code, payload = cli._status_payload("", self.config_file)
-        self.assertEqual(code, 0)
-        self.assertTrue(payload["Installed"])
-        self.assertEqual(payload["Mode"], "full")
-        self.assertEqual(payload["ConfiguredMode"], "full")
-        self.assertTrue(payload["ActiveConnect"])
-        self.assertEqual(payload["TargetUser"], "")
-        self.assertEqual(payload["CredentialPath"], str(self.cred_file))
-        self.assertEqual(
-            payload["Credentials"],
-            f"systemd-creds file present ({self.cred_file})",
-        )
-        self.assertEqual(payload["LastStatus"], None)
+        for removed in ("Mode", "ConfiguredMode", "ActiveConnect", "CredentialPath"):
+            self.assertNotIn(removed, payload)
 
     def test_print_status_not_installed_installed_and_error(self):
         with contextlib.redirect_stdout(io.StringIO()) as stdout:
@@ -292,21 +249,19 @@ class CliTests(unittest.TestCase):
         text = stdout.getvalue()
         self.assertIn("configuration error: broken file", text)
 
-        self.write_config(self.config_data("standard"))
+        self.write_config(self.config_data())
         self.write_state({"LastStatus": "Online", "LastSsid": "CampusNet"})
-        _code, payload = cli._status_payload("", self.config_file)
+        _code, payload = cli._status_payload(self.config_file)
         with contextlib.redirect_stdout(io.StringIO()) as stdout:
             cli._print_status(payload)
         text = stdout.getvalue()
         for expected in (
             "NITC WiFi Auto Login status",
-            "Mode              : standard",
             "Configured SSID   : CampusNet",
             "Wi-Fi profile     : CampusProfile (nmcli)",
             "Interface         : wlan0",
             f"Portal URL        : {DEFAULT_PORTAL_URL}",
             "Poll interval     : 5 minute(s)",
-            "Active connect    : disabled",
             "NITC username     : alice",
             "Target user       : bob",
             f"Config file       : {self.config_file}",
@@ -318,12 +273,15 @@ class CliTests(unittest.TestCase):
             "Installed at      : 2026-01-02T03:04:05.000000Z",
         ):
             self.assertIn(expected, text)
+        self.assertNotIn("Mode ", text)
+        self.assertNotIn("Mode       ", text)
+        self.assertNotIn("Active connect", text)
 
     def test_cmd_status_text_and_json_output(self):
-        self.write_config(self.config_data("standard"))
+        self.write_config(self.config_data())
         self.write_state({"LastStatus": "Online", "LastSsid": "CampusNet"})
 
-        args = argparse.Namespace(mode=None, json=False)
+        args = argparse.Namespace(json=False)
         with contextlib.redirect_stdout(io.StringIO()) as stdout:
             code = cli._cmd_status(args)
         self.assertEqual(code, 0)
@@ -331,48 +289,27 @@ class CliTests(unittest.TestCase):
         self.assertIn("NITC WiFi Auto Login status", text)
         self.assertIn("Last status       : Online", text)
 
-        args = argparse.Namespace(mode=None, json=True)
+        args = argparse.Namespace(json=True)
         with contextlib.redirect_stdout(io.StringIO()) as stdout:
             code = cli._cmd_status(args)
         self.assertEqual(code, 0)
         parsed = json.loads(stdout.getvalue())
-        expected_code, expected = cli._status_payload("", self.config_file)
+        expected_code, expected = cli._status_payload(self.config_file)
         self.assertEqual(expected_code, 0)
         self.assertEqual(parsed, expected)
 
         # Missing config: JSON still emitted and exit code is 1.
         self.config_file.unlink()
         with contextlib.redirect_stdout(io.StringIO()) as stdout:
-            code = cli._cmd_status(argparse.Namespace(mode=None, json=True))
+            code = cli._cmd_status(argparse.Namespace(json=True))
         self.assertEqual(code, 1)
         parsed = json.loads(stdout.getvalue())
         self.assertFalse(parsed["Installed"])
         self.assertEqual(parsed["ConfigFile"], str(self.config_file))
 
     # ------------------------------------------------------------------
-    # Mode resolution and root checks
+    # Root checks
     # ------------------------------------------------------------------
-    def test_mode_or_config_mode(self):
-        self.assertEqual(cli._mode_or_config_mode("full"), "full")
-        self.assertEqual(cli._mode_or_config_mode("standard"), "standard")
-
-        # Missing config defaults to standard.
-        self.assertEqual(cli._mode_or_config_mode(None), "standard")
-
-        self.write_config(self.config_data("full"))
-        self.assertEqual(cli._mode_or_config_mode(None), "full")
-        self.assertEqual(cli._mode_or_config_mode(""), "full")
-        self.assertEqual(cli._mode_or_config_mode("bogus"), "full")
-
-        self.write_config(self.config_data("standard"))
-        self.assertEqual(cli._mode_or_config_mode(None), "standard")
-
-        self.config_file.write_text("not json", encoding="utf-8")
-        self.assertEqual(cli._mode_or_config_mode(None), "standard")
-
-        self.write_config(self.config_data("standard", Mode="unknown"))
-        self.assertEqual(cli._mode_or_config_mode(None), "standard")
-
     def test_require_root(self):
         with mock.patch.object(cli.os, "geteuid", return_value=1000):
             with contextlib.redirect_stderr(io.StringIO()) as stderr:
@@ -415,8 +352,6 @@ class CliTests(unittest.TestCase):
         args = parser.parse_args(
             [
                 "install",
-                "--mode",
-                "full",
                 "--user",
                 "bob",
                 "--ssid",
@@ -444,7 +379,6 @@ class CliTests(unittest.TestCase):
         perform_install.assert_called_once()
         opts, paths = perform_install.call_args.args
         self.assertIsInstance(opts, cli.InstallOptions)
-        self.assertEqual(opts.mode, "full")
         self.assertEqual(opts.user, "bob")
         self.assertEqual(opts.ssid, "MyWiFi")
         self.assertEqual(opts.profile_name, "MyProfile")
@@ -456,25 +390,18 @@ class CliTests(unittest.TestCase):
         self.assertTrue(opts.non_interactive)
         self.assertTrue(opts.keep_credentials)
         self.assertTrue(opts.skip_start)
+        self.assertFalse(hasattr(opts, "mode"))
         self.assertIsInstance(paths, cli.InstallPaths)
         self.assertEqual(paths.root, Path(os.environ["NITC_WIFI_INSTALL_ROOT"]))
 
-    def test_install_default_mode_uses_existing_config_or_standard(self):
+    def test_main_install_dispatches_with_defaults(self):
         with mock.patch.object(cli.os, "geteuid", return_value=0):
             with mock.patch.object(cli, "perform_install", return_value=0) as perform_install:
                 self.assertEqual(cli.main(["install"]), 0)
                 opts, _paths = perform_install.call_args.args
-                self.assertEqual(opts.mode, "standard")
-
-                self.write_config(self.config_data("full"))
-                self.assertEqual(cli.main(["install"]), 0)
-                opts, _paths = perform_install.call_args.args
-                self.assertEqual(opts.mode, "full")
-
-                self.write_config(self.config_data("standard"))
-                self.assertEqual(cli.main(["install"]), 0)
-                opts, _paths = perform_install.call_args.args
-                self.assertEqual(opts.mode, "standard")
+                self.assertIsNone(opts.user)
+                self.assertIsNone(opts.ssid)
+                self.assertFalse(opts.non_interactive)
 
     def test_uninstall_args_mapping_and_install_root(self):
         parser = cli.build_parser()
@@ -496,17 +423,13 @@ class CliTests(unittest.TestCase):
         opts, _paths = perform_uninstall.call_args.args
         self.assertIsNone(opts.user)
 
-    def test_run_command_passes_mode_to_runner(self):
+    def test_run_command_calls_runner_without_arguments(self):
         with mock.patch.object(cli, "run", return_value=0) as run_mock:
-            self.assertEqual(cli.main(["run", "--mode", "full"]), 0)
-            run_mock.assert_called_once_with("full")
-            run_mock.reset_mock()
             self.assertEqual(cli.main(["run"]), 0)
-            run_mock.assert_called_once_with(None)
+            run_mock.assert_called_once_with()
             run_mock.reset_mock()
-            # Defensive handling when a Namespace bypasses argparse choices.
-            self.assertEqual(cli._cmd_run(argparse.Namespace(mode="weird")), 0)
-            run_mock.assert_called_once_with(None)
+            self.assertEqual(cli._cmd_run(argparse.Namespace()), 0)
+            run_mock.assert_called_once_with()
 
     def test_install_root_from_env_and_main_help(self):
         with mock.patch.dict(os.environ, {}, clear=False):

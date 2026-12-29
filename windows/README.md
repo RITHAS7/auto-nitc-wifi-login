@@ -11,14 +11,13 @@ This is an unofficial project, not affiliated with NITC. Use it only with your o
 - Saves an open, auto-connect Wi-Fi profile for `MBH2_WiFi` for the current Windows user, so Windows joins it automatically when the laptop is in range.
 - Registers a hidden per-user Scheduled Task, `NitcWifi-AutoLogin`, that signs in to the captive portal whenever the network is not yet online.
 - Keeps checking (every 2 minutes by default) and signs in again when the portal session expires.
-- In **Full** mode the task can also actively switch the Wi-Fi adapter to `MBH2_WiFi` when it is visible.
-- Everything is per Windows user: config, credentials, task and Wi-Fi profile. Each user on the PC installs separately.
+- Everything is per Windows user: config, credentials, task and Wi-Fi profile. Each user on the PC installs separately. No administrator rights are needed.
 - After installation, the app is self-contained in `%LOCALAPPDATA%\NitcWifi`; it does not need the repository.
 
 ## How it works
 
 1. **Wi-Fi auto-connect.** The installer writes a WLAN profile (open authentication, no encryption, automatic connection) for `MBH2_WiFi` and adds it for the current user with `netsh wlan add profile ... user=current`. Normally the profile is named `MBH2_WiFi`. If Windows already has an all-user or Group Policy profile with that name, adding a current-user profile with the same name is refused, so the installer adds a current-user profile named `NitcWifi-MBH2_WiFi` for the same SSID instead. That keeps any pre-existing profile untouched. It then tries (best effort) to make the new profile preferred on the Wi-Fi adapter. Windows connects when the network is in range.
-2. **Hidden Scheduled Task.** `NitcWifi-AutoLogin` runs as the current user and starts `C:\Windows\System32\wscript.exe "<install dir>\run-hidden.vbs"`, which launches a hidden Windows PowerShell process running `NitcWifi.ps1` and waits for it to finish so Task Scheduler records its exit code. Triggers: at user logon (10 s delay), when Windows reports a network connection (NetworkProfile event 10000, 5 s delay), and every `PollMinutes` minutes (default 2) indefinitely. Only one run at a time; overlapping starts are ignored. Battery operation is allowed and missed starts run when possible.
+2. **Hidden Scheduled Task.** `NitcWifi-AutoLogin` runs as the current user with a limited (non-elevated) token and starts `C:\Windows\System32\wscript.exe "<install dir>\run-hidden.vbs"`, which launches a hidden Windows PowerShell process running `NitcWifi.ps1` and waits for it to finish so Task Scheduler records its exit code. Triggers: at user logon (10 s delay), when Windows reports a network connection (NetworkProfile event 10000, 5 s delay), and every `PollMinutes` minutes (default 2) indefinitely. Only one run at a time; overlapping starts are ignored. Battery operation is allowed and missed starts run when possible.
 3. **Captive-portal detection.** On `MBH2_WiFi` a raw HTTP GET of `http://connectivitycheck.gstatic.com/generate_204` (fallback `http://1.1.1.1/` if that fails) classifies the network:
    - HTTP 204, or a normal 2xx page with no redirect and no password form: **Online** -> nothing to do.
    - HTTP redirect, HTML meta/JavaScript redirect, or a page containing a password form: **Captive** -> log in.
@@ -38,25 +37,10 @@ This is an unofficial project, not affiliated with NITC. Use it only with your o
 - Windows PowerShell 5.1 and `wscript.exe` (Windows Script Host, both built in on standard Windows 10/11). No external PowerShell modules and no PowerShell 7 are needed. On Windows 11 builds where the VBScript optional feature was removed, enable it or the hidden task cannot start.
 - An NITC `MBH2_WiFi` account (username and password).
 - Default portal URL: `http://172.20.28.1:8002/index.php?zone=hostelzone`. It is used for the pfSense fallback; the actual login page is found via the probe/redirect and gateway discovery.
-- **Standard mode:** no administrator rights.
-- **Full mode:** administrator rights for the installer, plus Location services and "Let desktop apps access your location" enabled (Settings -> Privacy & security -> Location, or run `start ms-settings:privacy-location`). Windows requires this for listing visible Wi-Fi networks and for active switching.
+- No administrator rights are needed. If you start the installer from an elevated prompt, it still installs the same per-user setup and registers the task with a limited token.
 - Python 3 only for the mock portal used by the integration tests (not needed to run the app).
 
 ## Quick start
-
-### Standard vs Full mode
-
-The mode is chosen only by whether the installer process is running elevated (as administrator).
-
-| | Standard | Full |
-| --- | --- | --- |
-| Install as | normal user (double-click) | administrator ("Run as administrator") |
-| Wi-Fi connection | Windows auto-connects using the saved profile | same, plus the task can run `netsh wlan connect` when `MBH2_WiFi` is visible |
-| Task run level | Limited (non-elevated) | Highest |
-| Extra requirement | none | Location services + "Let desktop apps access your location" |
-| Use when | default, simplest | Windows does not switch to `MBH2_WiFi` on its own, or you want active switching |
-
-Rerunning the installer in the other mode updates the task run level and the `ActiveConnect` setting. If in doubt, Standard works whenever Windows already connects to `MBH2_WiFi` by itself.
 
 ### Get the code
 
@@ -72,10 +56,10 @@ Open the `windows` folder inside the repository on Windows (for example `C:\Temp
 
 From the `windows` folder:
 
-- **Standard mode (recommended for most laptops):** double-click `install.cmd`. No administrator rights are needed.
-- **Full mode (optional):** only needed if Windows does not switch to `MBH2_WiFi` on its own. Right-click `install.cmd` and choose **Run as administrator**. On Windows 11 you may need **Show more options** first. In an already elevated PowerShell/Command Prompt you can also run `.\install.cmd` or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-NitcWifi.ps1`.
+- Double-click `install.cmd`, or run `.\install.cmd` normally. No administrator rights are needed.
+- In an already open PowerShell/Command Prompt you can also run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-NitcWifi.ps1`.
 
-The `.cmd` wrappers pause at the end so you can read the output. Approve the UAC prompt with **your own account** (same user, elevated token), not a different administrator's credentials. If the elevated process belongs to a different account than the signed-in user, the installer stops before changing anything; see Troubleshooting.
+The `.cmd` wrappers pause at the end so you can read the output.
 
 ### What the installer prompts for and stores
 
@@ -84,7 +68,7 @@ The `.cmd` wrappers pause at the end so you can read the output. Approve the UAC
 - Credentials are encrypted with Windows DPAPI for the current Windows user and written to `%LOCALAPPDATA%\NitcWifi\credentials.dat`. Only that Windows user on that PC can decrypt the file.
 - Never put the password in the repository, a script, or a command line. Use the prompt. For scripted installs there are `-Username` and `-Password <SecureString>` parameters with `-NonInteractive`, but obtain the SecureString interactively (for example `Read-Host -AsSecureString`), never as literal text.
 - Optional installer parameters: `-Ssid` (default `MBH2_WiFi`), `-PortalUrl` (its host must be an allowed private/NITC host), `-PollMinutes` (1-1440, default 2), `-SkipTaskStart`.
-- The installer finishes by printing the chosen mode, task name, install/log paths and the installed commands.
+- The installer finishes by printing the task name, task start state, install/log paths, and the installed commands.
 
 ## After install
 
@@ -95,10 +79,10 @@ Installed files under `%LOCALAPPDATA%\NitcWifi` (usually `C:\Users\<you>\AppData
 | `Show-Status.cmd` | Status report: config, adapter/current SSID, probe result, task state and last run/result, credentials present, state summary, last 10 log lines. |
 | `Run-Now.cmd` | Runs `NitcWifi.ps1` immediately in a visible console and prints one summary line. Use it to test a login immediately. |
 | `Uninstall-NitcWifi.cmd` | Uninstalls everything (removes itself from the folder at the end). |
-| `Install-NitcWifi.ps1` | Installed copy of the installer, for changing credentials or mode without the repo. |
+| `Install-NitcWifi.ps1` | Installed copy of the installer, for changing credentials or settings without the repo. |
 | `NitcWifi.ps1`, `NitcWifi.Core.psm1`, `Status-NitcWifi.ps1`, `Uninstall-NitcWifi.ps1`, `run-hidden.vbs` | Application files. |
 | `wifi-profile.xml` | Generated Wi-Fi profile that was added. Its profile name is in `config.json` as `ProfileName`. |
-| `config.json` | Settings: `Version`, `Ssid`, `ProfileName`, `PortalUrl`, `ProbeUrl`, `ProbeIpUrl`, `ActiveConnect`, `PollMinutes`, `InstalledAt`, `TaskName`. No secrets. |
+| `config.json` | Settings: `Version`, `Ssid`, `ProfileName`, `PortalUrl`, `ProbeUrl`, `ProbeIpUrl`, `PollMinutes`, `InstalledAt`, `TaskName`. No secrets. |
 | `credentials.dat` | Credential vault: base64 of a DPAPI-encrypted JSON object `{Username, Password}`, current user only. |
 | `state.json` | Last result: `LastStatus`, `LastSsid`, `LearnedPortalUrl`, `LastErrorKey`, `LastErrorLoggedAt`, `LastSignedInAt`, `UpdatedAt`. Safe to delete; recreated on the next run. No secrets. |
 | `logs\nitc-wifi.log` | Log: `yyyy-MM-dd HH:mm:ss [LEVEL] message` with `INFO`, `WARN`, `ERROR`. Rotates to `nitc-wifi.log.old` above 512 KB. Never contains passwords. |
@@ -111,17 +95,17 @@ Convenience shortcuts in the installed folder:
 
 Repository wrappers inside `windows/` (they call the scripts in that folder and pause at the end):
 
-- `install.cmd` -> `Install-NitcWifi.ps1` (double-click = Standard, Run as administrator = Full)
+- `install.cmd` -> `Install-NitcWifi.ps1`
 - `status.cmd` -> `Status-NitcWifi.ps1` (reads the installed config from `%LOCALAPPDATA%\NitcWifi`)
 - `uninstall.cmd` -> `Uninstall-NitcWifi.ps1`
 
 There is no `Run-Now.cmd` in the repo; it exists only in the installed folder.
 
-### Changing credentials
+### Changing credentials or settings
 
 - Rerun the installer (`windows\install.cmd`, or from PowerShell: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\NitcWifi\Install-NitcWifi.ps1"`). When it asks `Keep existing saved credentials? [Y/n]`, answer `n`, then enter the new username and password.
-- Or uninstall and install again.
-- Rerunning keeps previously saved settings for any option you do not pass (`Ssid`, `PortalUrl`, `PollMinutes`, probe URLs and `ProfileName`), refreshes the Wi-Fi profile and task registration, and sets Standard or Full based on whether that run is elevated. It prints a note when the mode changes. Run it as administrator if you want Full mode.
+- Rerunning keeps previously saved settings for any option you do not pass (`Ssid`, `PortalUrl`, `PollMinutes`, probe URLs and `ProfileName`), refreshes the Wi-Fi profile, app files, config, wrappers, and task registration, and starts the task again. Existing state and logs are kept.
+- If the saved configuration contains legacy elevated settings from an earlier version, rerunning the installer removes them, rewrites the configuration for the current user, and registers the task with a limited (non-elevated) token; it prints a note when it does this.
 - If you changed your Windows account/password or switched to another Windows user, the old DPAPI file cannot be decrypted; rerun the installer and re-enter the credentials.
 
 ### Uninstall
@@ -129,7 +113,7 @@ There is no `Run-Now.cmd` in the repo; it exists only in the installed folder.
 1. Run `%LOCALAPPDATA%\NitcWifi\Uninstall-NitcWifi.cmd` (or `uninstall.cmd` from the `windows` folder, or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Uninstall-NitcWifi.ps1`).
 2. It stops and removes the Scheduled Task `NitcWifi-AutoLogin`, deletes only the exact Wi-Fi profile recorded in `config.json` (`ProfileName`; older configs fall back to the SSID) after confirming it exists, and removes `%LOCALAPPDATA%\NitcWifi`. If no saved configuration exists, it does not delete any Wi-Fi profile. If the task cannot be verified as removed, it leaves the profile and files in place so you can fix the access problem and rerun.
 3. When launched from the installed `Uninstall-NitcWifi.cmd`, the wrapper deletes itself after the final keypress, so the folder is gone.
-4. No administrator rights are normally needed. If a piece cannot be removed, the uninstaller prints a warning and exits with code 1; rerun it from an elevated prompt and delete `%LOCALAPPDATA%\NitcWifi` manually if files remain. A Full-mode task created elevated must be uninstalled from an elevated prompt.
+4. No administrator rights are normally needed. If a piece cannot be removed, the uninstaller prints a warning and exits with code 1; delete `%LOCALAPPDATA%\NitcWifi` manually if files remain. If an older elevated task cannot be removed without administrator rights, the uninstaller reports that; rerun it from an elevated prompt.
 5. Pre-existing Wi-Fi profiles with the SSID name, other saved Wi-Fi networks, and other Windows users' installs are untouched.
 
 ## How it decides to log in
@@ -140,9 +124,7 @@ Trigger: logon / network-connected event / every PollMinutes (default 2) / Run-N
   -> read config.json, decrypt credentials.dat (DPAPI, current user)
   -> no Wi-Fi adapter? -> log WARN (rate-limited), exit 0
   -> on MBH2_WiFi?
-       no:  Full mode AND task elevated AND MBH2_WiFi visible?
-              yes -> netsh wlan connect, then re-check
-            still not on MBH2_WiFi -> log "Waiting for MBH2_WiFi" on change, exit 0
+       no:  log "Waiting for MBH2_WiFi" on change, exit 0
   -> probe connectivity (generate_204 URL, fallback 1.1.1.1)
        Online  -> nothing to do, exit 0
        Captive -> portal URL from the probe (if allowed)
@@ -192,7 +174,7 @@ These talk to a local mock portal and need Python 3.
 
 The mock resets its state before every scenario via `/reset`. It simulates ordinary and pfSense forms, session cookies, JavaScript redirects, a terms interstitial, Sophos, the pfSense fallback path, rejection, an online network, a pfSense-style connected page with a logout form, and a GET login form that checks the redirect `Referer`. Its login is fake test data (`nitcuser` / `S3cret!& pass`).
 
-At the time of writing, the unit suite reports 266 assertions passing on Windows PowerShell 5.1 and the integration suite reports 130 assertions passing against the mock portal (0 failures each). The DPAPI and task-XML unit checks require Windows.
+Both suites should finish with 0 failures; the DPAPI and task-XML unit checks require Windows.
 
 ## Troubleshooting
 
@@ -200,15 +182,14 @@ At the time of writing, the unit suite reports 266 assertions passing on Windows
 
 - Check that Wi-Fi is on and the adapter is enabled. `Show-Status.cmd` shows the adapter it found and the current SSID.
 - Check the profile exists: `netsh wlan show profiles` should list `MBH2_WiFi`, or `NitcWifi-MBH2_WiFi` when an all-user profile named `MBH2_WiFi` already existed. `Show-Status.cmd` shows the configured SSID and any distinct Wi-Fi profile name. The installer adds the profile per user; if adding it failed, the installer prints the `netsh` error.
-- **Standard mode never connects for you.** It relies on Windows auto-connect. If Windows stays on another saved network (phone hotspot, home Wi-Fi), disconnect that network or switch to Full mode.
-- **Full mode** switches only when the task runs elevated and `MBH2_WiFi` is visible. Enable Location services and "Let desktop apps access your location" (`start ms-settings:privacy-location`). Without them `netsh wlan show networks` fails or returns nothing and the log shows `MBH2_WiFi is not in range.`.
+- This app relies on Windows auto-connect and never switches Wi-Fi networks itself. If Windows stays on another saved network (phone hotspot, home Wi-Fi), disconnect that network or set `MBH2_WiFi` to connect automatically.
 - Connect manually once from the Windows Wi-Fi menu to confirm the adapter and signal are fine, then run `Run-Now.cmd`.
-- If you installed in Standard mode and want active switching, rerun the installer as administrator.
+- If you installed before a newer release, rerun `install.cmd` so the saved profile and task are refreshed.
 
 ### Task does not run
 
 - Run `Show-Status.cmd`: it shows the task state, last run time and last result. The task waits for `NitcWifi.ps1`, so `LastTaskResult` reflects its exit code (`0` success or already handled, `1` login/credential error, `267011` never run). In Task Scheduler the task is `NitcWifi-AutoLogin` (hidden; use View -> Show Hidden Devices). Expected triggers: logon, network-connected event, and a repeating timer.
-- The task is per-user and interactive: it runs only while the same Windows user that installed it is logged on. If the task was created elevated for another account, it belongs to that account; the installer now refuses to install in that situation (see the UAC note below).
+- The task is per-user and interactive: it runs only while the same Windows user that installed it is logged on. If an older elevated task belongs to another account, remove it from an elevated prompt or that account, then rerun `install.cmd` as the user who wants NITC WiFi login.
 - `Run-Now.cmd` runs the same check immediately in a visible window. If that works but the schedule does not, rerun the installer to re-register the task.
 - If Windows refuses task creation (group policy or security software), the installer stops with an error saying task creation was denied and exits with code 1. Fix the cause and run it again; rerunning the installer is safe.
 - `Show-Status.cmd` saying "not installed for this user" usually means you are in a different Windows account from the one that installed it.
@@ -227,18 +208,16 @@ At the time of writing, the unit suite reports 266 assertions passing on Windows
 - Only plain username/password portal forms (plus Sophos and pfSense style pages) are supported. Captcha, OTP/2FA, SSO/SAML and "sign in with Microsoft/Google" pages are not.
 - The task uses only the credentials saved in its DPAPI vault; it does not read browser cookies. If a browser is already logged in as a **different** account, the portal may treat the device as online (so the task does nothing) or the network session may belong to that browser account. Log out of the portal in the browser, reconnect, and run `Run-Now.cmd`. If the browser is logged in as the same account, there is nothing to do.
 
-### netsh, Location and elevation errors
+### netsh and task errors
 
-- `netsh wlan show networks` and active connect in Full mode need Location services to be on, including "Let desktop apps access your location" (Settings -> Privacy & security -> Location, or `start ms-settings:privacy-location`).
 - Adding the Wi-Fi profile (`netsh wlan add profile ... user=current`) normally needs no admin rights. If it fails, read the message from the installer; retry from an elevated prompt if policy blocks it.
-- Uninstaller warnings about the task or the install folder usually mean another process is using files, or rights are missing. Rerun the uninstaller as administrator, then delete `%LOCALAPPDATA%\NitcWifi` manually if needed.
-- **UAC / account mismatch:** when UAC asks for administrator approval, approve it for your own account (same user, elevated token). If the elevated prompt runs as a different administrator account, the installer detects the mismatch and stops before writing anything. Use Standard mode, or sign in with the account that will use NITC WiFi and install as administrator again.
+- Uninstaller warnings about the task or the install folder usually mean another process is using files, or rights are missing. If a task from an earlier elevated installation cannot be removed, rerun the uninstaller as administrator, then delete `%LOCALAPPDATA%\NitcWifi` manually if needed.
 - If scripts are blocked by an organization policy (`Restricted` or `AllSigned` enforced by Group Policy), the hidden task cannot start even though it passes `-ExecutionPolicy Bypass`. Check `Get-ExecutionPolicy -List`; the process-level setting must allow local scripts. If `wscript.exe` is missing (VBScript optional feature removed), enable it or the installer will stop with an error.
 
 ### Working offline away from campus
 
 - This is fine. Off campus the task sees another network or no internet and exits 0. It logs "Waiting for MBH2_WiFi (current: ...)" once when the state changes, then stays quiet. On return to campus, the next connect trigger or 2-minute poll handles the login.
-- The task never disconnects other networks; only Full mode issues a connect command for `MBH2_WiFi`, and only when that SSID is visible.
+- The task never switches or disconnects Wi-Fi networks.
 
 ### ExecutionPolicy notes
 
@@ -251,7 +230,7 @@ At the time of writing, the unit suite reports 266 assertions passing on Windows
 - Unofficial tool, not affiliated with or endorsed by NITC. Use it only with your own credentials, and follow NITC's network usage rules. The portal may change at any time and break automation.
 - The default portal and NITC captive portal are plain HTTP on the local network. Your username and password are submitted over HTTP to that local portal, just as with a browser login. DPAPI protects `credentials.dat` at rest for your Windows user on this PC only; it does not protect against malware or someone running code as your Windows user. Do not share `credentials.dat`.
 - The installer refuses a portal URL whose host is not a private/NITC host, and the login code will not send credentials to hosts outside the allowlist (private IPv4, loopback, link-local, `nitc.ac.in` and subdomains, configured and learned portal hosts). HTTPS certificate errors are ignored only for allowed hosts.
-- **Full mode privilege note:** Full mode registers a task with highest privileges that runs scripts from `%LOCALAPPDATA%\NitcWifi`, a folder the same Windows user can modify. Any process running as that user could alter those scripts and have the change run elevated at the next trigger. Prefer Standard mode unless you need active Wi-Fi switching, and uninstall Full mode when you no longer need it. The task uses the full path to `wscript.exe` and PowerShell to avoid executable search-path hijacking, but the per-user script files remain user-writable.
+- The installer never self-elevates. The Scheduled Task is registered to run as the current user with a limited (LeastPrivilege) token, and the app never requires administrator rights for normal operation.
 - Never commit real credentials, `config.json`, `credentials.dat`, `state.json`, or logs. The repository `.gitignore` excludes them.
 - The software is provided "as is", without warranty of any kind; see [`../LICENSE`](../LICENSE) (MIT).
 
@@ -259,11 +238,11 @@ At the time of writing, the unit suite reports 266 assertions passing on Windows
 
 | Path | Purpose |
 | --- | --- |
-| `windows/Install-NitcWifi.ps1` | Installer. Prompts for credentials, validates the portal host, writes config, copies app files, installs the Wi-Fi profile, saves DPAPI credentials, registers and starts the task. Elevated = Full, normal = Standard. |
-| `windows/Uninstall-NitcWifi.ps1` | Removes the task, the Wi-Fi profile and the install folder. |
+| `windows/Install-NitcWifi.ps1` | Installer. Prompts for credentials, validates the portal host, writes config, copies app files, installs the Wi-Fi profile, saves DPAPI credentials, registers and starts the limited per-user task. |
+| `windows/Uninstall-NitcWifi.ps1` | Removes the task, the Wi-Fi profile and the install folder, and cleans up legacy elevated settings when found. |
 | `windows/NitcWifi.ps1` | Scheduled task entry point: one check/login attempt per run, prints one status line. |
 | `windows/Status-NitcWifi.ps1` | Human-readable status report. |
-| `windows/NitcWifi.Core.psm1` | Core module: paths, host allowlist, HTML form and redirect parsing, form filling, failure-text detection, connectivity probe, portal discovery and login, Wi-Fi adapter/SSID/connect via `netsh`, profile and task XML, DPAPI credential save/read, logging. |
+| `windows/NitcWifi.Core.psm1` | Core module: paths, host allowlist, HTML form and redirect parsing, form filling, failure-text detection, connectivity probe, portal discovery and login, Wi-Fi adapter/SSID via `netsh`, profile and task XML, DPAPI credential save/read, logging. |
 | `windows/run-hidden.vbs` | Hidden launcher started by the Scheduled Task. |
 | `windows/install.cmd`, `windows/uninstall.cmd`, `windows/status.cmd` | Windows wrappers that run the PowerShell scripts and pause. |
 | `windows/tests/Run-Tests.ps1` | Unit tests for the core module (no network, no mock needed). |
