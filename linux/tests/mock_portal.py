@@ -24,6 +24,7 @@ SCENARIOS = (
     "online",
     "pfsense_logout",
     "referer",
+    "fortigate",
 )
 
 LOCK = threading.Lock()
@@ -358,6 +359,54 @@ class Handler(BaseHTTPRequestHandler):
                     "<input type=\"password\" name=\"auth_pass\" value=\"\">"
                     "<button type=\"submit\" name=\"accept\" value=\"Login\">Login</button>"
                     "</form>"))
+            return
+
+        # FortiGate: one-time key in the URL, form posts to the root, and the
+        # connected page holds a keepalive redirect and a logout address.
+        if path == "/fortigate/generate_204":
+            if is_authed("fortigate"):
+                self._send(204)
+            else:
+                self._html(200, "<html><head><script language=\"JavaScript\">"
+                           "window.location=\"http://%s/fortigate/fgtauth?0a0b1c2d\";"
+                           "</script></head></html>" % self.headers.get("Host", ""))
+            return
+
+        if path == "/fortigate/fgtauth":
+            self._html(200, page(
+                "Firewall Authentication",
+                "<h2>Authentication Required</h2>"
+                "<form action=\"/fortigate/\" method=\"post\">"
+                "<input type=\"hidden\" name=\"4Tredir\" value=\"http://example.com/\">"
+                "<input type=\"hidden\" name=\"magic\" value=\"%s\">"
+                "<input name=\"username\" id=\"ft_un\" type=\"text\">"
+                "<input name=\"password\" id=\"ft_pd\" type=\"password\">"
+                "<input type=\"submit\" value=\"Continue\"></form>" % parsed.query))
+            return
+
+        if path == "/fortigate/" and method == "POST":
+            form = self._form()
+            if (first(form.get("username")) == USERNAME
+                    and first(form.get("password")) == PASSWORD
+                    and first(form.get("magic")) == "0a0b1c2d"
+                    and first(form.get("4Tredir")) == "http://example.com/"):
+                set_authed("fortigate", True)
+                self._html(200, "<html><script>window.location="
+                           "\"/fortigate/keepalive?0a0b1c2d\";</script></html>")
+            else:
+                self._html(200, page("Firewall Authentication",
+                                     "<h2>Firewall authentication failed. Please try again.</h2>"))
+            return
+
+        if path == "/fortigate/keepalive":
+            self._html(200, "<html><script>function bye(){location.href="
+                       "\"/fortigate/logout?0a0b1c2d\";}</script>"
+                       "<a href=\"/fortigate/logout?0a0b1c2d\">logout</a></html>")
+            return
+
+        if path == "/fortigate/logout":
+            set_authed("fortigate", False)
+            self._html(200, page("Logged out", "<p>Logged out</p>"))
             return
 
         if path == "/referer/generate_204":

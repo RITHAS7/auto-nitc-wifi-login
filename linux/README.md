@@ -5,8 +5,9 @@ campus Wi-Fi network (`MBH2_WiFi` by default) is connected and online, and signs
 in through the NITC captive portal when needed.
 
 This is the Linux companion to the Windows version in
-[`../windows/`](../windows/README.md). The repository root
-[`README.md`](../README.md) gives a unified overview of both platforms; this
+[`../windows/`](../windows/README.md) and the macOS version in
+[`../mac/`](../mac/README.md). The repository root
+[`README.md`](../README.md) gives a unified overview of all platforms; this
 file documents Linux setup, modes and behavior. Everything for Linux lives in
 this `linux/` directory.
 
@@ -200,8 +201,8 @@ Unit tests cover portal parsing/login scenarios, config/state/log/redaction,
 backends with fake commands, credentials with injected runners, runner flow,
 installer/uninstaller in temporary root directories, and CLI helpers.
 `tests/mock_portal.py` is a standalone copy of the mock portal used by the
-Windows integration tests so the Linux tests do not depend on the Windows
-folder.
+Windows and macOS test suites so the Linux tests do not depend on the other
+platform folders.
 
 ## Known limitations / not yet verified on real hardware
 

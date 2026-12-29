@@ -2,7 +2,7 @@
 
 Automatically connects a Windows 10/11 laptop to **MBH2_WiFi** and signs in to the NITC captive portal. It keeps checking in the background and signs in again when the portal session expires.
 
-This document covers the Windows implementation in `windows/`. For Linux, see [`linux/README.md`](../linux/README.md); for a platform overview, see the root [`README.md`](../README.md).
+This document covers the Windows implementation in `windows/`. For Linux and macOS, see [`linux/README.md`](../linux/README.md) and [`mac/README.md`](../mac/README.md); for a platform overview, see the root [`README.md`](../README.md).
 
 This is an unofficial project, not affiliated with NITC. Use it only with your own NITC account and in line with NITC's network policy. It is released under the MIT License (see [`../LICENSE`](../LICENSE)).
 
@@ -271,6 +271,7 @@ At the time of writing, the unit suite reports 266 assertions passing on Windows
 | `windows/tests/mock_portal.py` | Mock captive portal (Python 3 stdlib, `127.0.0.1:18080`). |
 | `windows/README.md` | This Windows guide. |
 | `linux/` | Native Linux implementation and documentation (`linux/README.md`). |
-| `README.md` | Repository overview for both platforms. |
+| `mac/` | Native macOS implementation and documentation (`mac/README.md`). |
+| `README.md` | Repository overview for all platforms. |
 | `LICENSE` | MIT License. |
 | `.gitignore` | Ignores runtime config, credentials, state and logs. |
