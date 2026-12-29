@@ -4,7 +4,7 @@
 #   echo "Downloading from GitHub..."; curl -fsSL --connect-timeout 10 https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/install-mac.sh | bash
 #
 # Options are passed on to "nitc-wifi install", for example:
-#   curl -fsSL <url> | bash -s -- --poll-minutes 5
+#   curl -fsSL <url> | bash -s -- --poll-seconds 60
 #
 # Needs only what macOS ships with. Do not run it with sudo.
 

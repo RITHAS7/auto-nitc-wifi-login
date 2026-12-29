@@ -78,6 +78,7 @@ is($form->{action}, 'http://10.0.0.1/go?a=1&b=2', 'form action is decoded and re
 is(NitcWifi::form_body($form, 'me@x', "p&\"%\xc3\xa9"), 'zone=h%22x&email=me%40x&pw=p%26%22%25%C3%A9&terms=on&ok=Sign%20in', 'form is filled');
 is(NitcWifi::html_redirect('<meta http-equiv="refresh" content="0; url=/next">', 'http://10.0.0.1/'), 'http://10.0.0.1/next', 'meta refresh');
 is(NitcWifi::html_redirect('<script>if (location == "x") {}</script>', 'http://10.0.0.1/'), undef, 'comparison is not a redirect');
+is(NitcWifi::html_redirect('<a href="http://10.255.255.1:1000/fgtauth?00aa11">x</a>', 'http://example.com/'), 'http://10.255.255.1:1000/fgtauth?00aa11', 'FortiGate link');
 ok(NitcWifi::is_login_failure('<p>Invalid&nbsp;<b>username</b> or password</p>'), 'failure text');
 ok(!NitcWifi::is_login_failure('<script>"invalid password"</script>Welcome'), 'failure text in a script is ignored');
 
@@ -93,6 +94,7 @@ my %scenario = (
     pfsense => '/pfsense/index.php?zone=hostelzone', cookie => '/cookie/index.php?zone=hostelzone',
     js => '/js/portal.php', interstitial => '/interstitial/terms.php', sophos => '/sophos/httpclient.html',
     pfsense_logout => '/pfsense_logout/index.php?zone=hostelzone', referer => '/referer/login.php',
+    fortigate => '/fortigate/fgtauth?0a0b1c2d',
 );
 for my $name (sort keys %scenario) {
     reset_portal();
@@ -109,7 +111,7 @@ for my $name (sort keys %scenario) {
 }
 
 reset_portal();
-for my $name (qw(pfsense interstitial sophos fail)) {
+for my $name (qw(pfsense interstitial sophos fortigate fail)) {
     my $config = config_for($name);
     my $login = NitcWifi::portal_login($base . ($scenario{$name} || '/fail/index.php'), $USER, 'wrong', $config, $private);
     is($login->{message}, 'Portal rejected the credentials.', "$name: wrong password is reported");
@@ -190,14 +192,14 @@ SKIP: {
     local $NitcWifi::DEFAULTS{ProbeIpUrl} = 'http://127.0.0.1:1/';
     reset_portal();
 
-    my ($code, $text) = program('install', '--poll-minutes', '3', '--portal-url', "$base/pfsense/");
+    my ($code, $text) = program('install', '--poll-seconds', '90', '--portal-url', "$base/pfsense/");
     is($code, 0, 'install') or diag $text;
     like($text, qr/waiting for MBH2_WiFi/, 'install: not on Wi-Fi yet');
     my $calls = slurp("$fake/calls");
     like($calls, qr/-addpreferredwirelessnetworkatindex $loopback MBH2_WiFi 0 OPEN/, 'install: network added');
     like($calls, qr/launchctl bootstrap gui\/$< /, 'install: background check started');
     unlike($calls . $text, qr/S3cret|@{[ unpack 'H*', 'S3cret' ]}/, 'install: password not on a command line or the screen');
-    like(slurp($NitcWifi::PLIST), qr{<integer>180</integer>}, 'install: interval');
+    like(slurp($NitcWifi::PLIST), qr{<integer>90</integer>}, 'install: interval');
     is((stat "$NitcWifi::DIR/config.json")[2] & 077, 0, 'install: files are private');
 
     my $run = sub { my ($ssid) = @_; spew("$fake/ssid", $ssid); return join ' ', program('run') };
@@ -209,10 +211,29 @@ SKIP: {
     like($run->('<redacted>'), qr/^0 NITC WiFi: signed in to Wi-Fi \(macOS hides/, 'run: hidden name, configured portal');
 
     reset_portal();
+    # 127.0.0.1 stands in for a portal address.
+    my @known = @NitcWifi::NITC_PORTALS;
+    is("@known", '172.20.28.1 10.255.255.1', 'known NITC portals');
     my $config = NitcWifi::read_json("$NitcWifi::DIR/config.json");
     NitcWifi::write_json("$NitcWifi::DIR/config.json", { %$config, PortalUrl => 'http://localhost:1/' });
     unlink "$NitcWifi::DIR/state.json";
-    like($run->('<redacted>'), qr/^0 .*127\.0\.0\.1 is not the NITC portal; nothing was sent/, 'run: hidden name, someone else\'s portal');
+    like($run->('<redacted>'), qr/^0 .*127\.0\.0\.1 is not a known NITC portal; nothing was sent/, 'run: hidden name, someone else\'s portal');
+    {
+        local @NitcWifi::NITC_PORTALS = ('127.0.0.1');
+        like($run->('<redacted>'), qr/^0 .*signed in/, 'run: hidden name, known NITC portal');
+        reset_portal();
+    }
+    {
+        local *NitcWifi::in_terminal = sub { 1 };
+        @answers = ('');
+        like($run->('<redacted>'), qr/not a known NITC portal/, 'run: unknown portal, not trusted by default');
+        @answers = ('y');
+        like($run->('<redacted>'), qr/signed in/, 'run: unknown portal, trusted when the user says so');
+        reset_portal();
+        like($run->('<redacted>'), qr/signed in/, 'run: and stays trusted');
+        reset_portal();
+        NitcWifi::write_json("$NitcWifi::DIR/config.json", { %$config, PortalUrl => 'http://localhost:1/' });
+    }
     is($run->('MBH2_WiFi'), "0 NITC WiFi: signed in to MBH2_WiFi.\n", 'run: same portal is fine on the NITC network');
 
     ($code, $text) = program('status');
@@ -228,7 +249,7 @@ SKIP: {
     @answers = ('y');
     ($code, $text) = program('install', '--portal-url', "$base/pfsense/");
     is($code, 0, 'install again: keeps the login');
-    is(NitcWifi::read_json("$NitcWifi::DIR/config.json")->{PollMinutes}, 3, 'install again: keeps settings');
+    is(NitcWifi::read_json("$NitcWifi::DIR/config.json")->{PollSeconds}, 90, 'install again: keeps settings');
     is((program('install', '--portal-url', 'http://evil.com/'))[0], 1, 'install: refuses a public portal');
 
     ($code, $text) = program('uninstall');

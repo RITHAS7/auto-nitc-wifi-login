@@ -33,8 +33,11 @@ our %DEFAULTS = (
     PortalUrl   => 'http://172.20.28.1:8002/index.php?zone=hostelzone',
     ProbeUrl    => 'http://connectivitycheck.gstatic.com/generate_204',
     ProbeIpUrl  => 'http://1.1.1.1/',
-    PollMinutes => 2,
+    PollSeconds => 30,
 );
+
+# Portals seen on NITC Wi-Fi: pfSense and FortiGate ("Campus Networking Centre").
+our @NITC_PORTALS = qw(172.20.28.1 10.255.255.1);
 
 our %CMD = (
     curl         => '/usr/bin/curl',
@@ -389,8 +392,11 @@ sub html_redirect {
     ) {
         next unless $html =~ $pattern;
         my $target = trim(html_decode($2));
-        return resolve_url($base, $target) if $target ne '';
+        # A connected page can hold its logout address in a script.
+        return resolve_url($base, $target) if $target ne '' && $target !~ m{(?:log|sign)[_-]?out[^/]*\z}i;
     }
+    # FortiGate can also send a page with only a link to its login page.
+    return $1 if $html =~ m{(https?://[^"'\s<>]+/fgtauth\?[0-9a-z]+)}i;
     return undef;
 }
 
@@ -502,7 +508,7 @@ sub portal_login {
         unless host_allowed(url_host($start), $policy);
 
     my %common = (policy => $policy, timeout => 6, deadline => $overall - 8, session => new_session());
-    my ($url, $body, $page, $submitted, $message, %seen) = ($start);
+    my ($url, $body, $page, $submitted, $message, %seen, %visited) = ($start);
 
     # Sends a filled form. Returns the response, or nothing if it cannot.
     my $send = sub {
@@ -564,7 +570,7 @@ sub portal_login {
         }
         my $redirect = html_redirect($body, $url);
         if ($redirect) {
-            last unless host_allowed(url_host($redirect), $policy);
+            last if !host_allowed(url_host($redirect), $policy) || $visited{$redirect}++;
             ($url, $body) = ($redirect, undef);
             next;
         }
@@ -654,7 +660,7 @@ sub read_credentials {
 # One check
 # ---------------------------------------------------------------------------
 
-# Returns (status line, exit code).
+# Returns (status line, exit code, host of an unknown portal if that is the reason).
 sub check {
     my ($config, $state) = @_;
     my $ssid = $config->{Ssid};
@@ -682,11 +688,11 @@ sub check {
         return ("waiting for $ssid (current: $shown).", 0);
     }
 
-    # When macOS hides the network name this could be any network, so only the
-    # configured portal and nitc.ac.in may see the password.
+    # When macOS hides the network name this could be any network, so only
+    # portals known to be NITC's may see the password.
     my $verified = $current eq $ssid;
     my $network = $verified ? $ssid : 'Wi-Fi (macOS hides the network name)';
-    my $policy = { private => $verified, hosts => [ url_host($config->{PortalUrl}) ] };
+    my $policy = { private => $verified, hosts => [ url_host($config->{PortalUrl}), @NITC_PORTALS, @{ $config->{TrustedHosts} || [] } ] };
     $state->{LastSsid} = $current;
     local $INTERFACE = $device if $INTERFACE eq '';
 
@@ -709,9 +715,9 @@ sub check {
         $state->{LastStatus} = 'Failed';
         if ($probe->{portal}) {
             my $host = url_host($probe->{portal}) || 'an unknown host';
-            my $text = "Login page at $host is not the NITC portal; nothing was sent to it.";
+            my $text = "Login page at $host is not a known NITC portal; nothing was sent to it.";
             $warn_once->('foreign-portal', 15, $text);
-            return ($text, 0);
+            return ($text, 0, $host);
         }
         $warn_once->('no-portal', 15, "No internet and no login portal reachable ($probe->{reason}).");
         return ('offline; no login portal reachable.', 0);
@@ -751,7 +757,7 @@ sub run_check {
     local $SIG{ALRM} = sub { die "timed out\n" };
     alarm 170;
     my $state = read_json("$DIR/state.json") || {};
-    my ($line, $code) = eval { check($config, $state) };
+    my ($line, $code, $unknown) = eval { check($config, $state) };
     if ($@) {
         ($line, $code) = ('unexpected error: ' . one_line($@), 1);
         write_log('ERROR', $line);
@@ -759,11 +765,26 @@ sub run_check {
     alarm 0;
     $state->{UpdatedAt} = time;
     write_json("$DIR/state.json", $state);
-    return ($line, $code);
+    return ($line, $code, $unknown);
+}
+
+sub in_terminal { return -t STDOUT }
+
+# After a check in the Terminal, offers to trust a portal it did not know.
+sub offer_trust {
+    my ($host) = @_;
+    return 0 unless $host && in_terminal() && host_allowed($host, { private => 1 });
+    print "  The login page at $host is not one this app knows.\n";
+    return 0 unless ask("  Are you on NITC WiFi now, and should it get your NITC login? [y/N] ") =~ /^\s*y/i;
+    my $config = read_json("$DIR/config.json") || {};
+    push @{ $config->{TrustedHosts} }, $host;
+    write_json("$DIR/config.json", $config);
+    return 1;
 }
 
 sub cmd_run {
-    my ($line, $code) = run_check();
+    my ($line, $code, $unknown) = run_check();
+    ($line, $code) = run_check() if offer_trust($unknown);
     print "NITC WiFi: $line\n";
     return $code;
 }
@@ -780,11 +801,12 @@ sub xml_escape {
     return $text;
 }
 
-# Runs at login, when the network changes and every few minutes.
+# Runs at login, when the network changes and every few seconds.
+# The timer matters: macOS does not always report a network change before the
+# portal login is done.
 sub plist_xml {
-    my ($minutes) = @_;
+    my ($seconds) = @_;
     my $program = xml_escape("$DIR/nitc-wifi");
-    my $seconds = $minutes * 60;
     return <<"XML";
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -807,8 +829,6 @@ sub plist_xml {
         <string>/Library/Preferences/SystemConfiguration</string>
         <string>/private/var/run/resolv.conf</string>
     </array>
-    <key>ProcessType</key>
-    <string>Background</string>
     <key>StandardOutPath</key>
     <string>/dev/null</string>
     <key>StandardErrorPath</key>
@@ -890,9 +910,9 @@ sub cmd_install {
     Getopt::Long::GetOptionsFromArray(\@args,
         'ssid=s'         => \$config{Ssid},
         'portal-url=s'   => \$config{PortalUrl},
-        'poll-minutes=i' => \$config{PollMinutes},
-    ) && !@args or die "Usage: nitc-wifi install [--ssid NAME] [--portal-url URL] [--poll-minutes N]\n";
-    die "--poll-minutes must be between 1 and 1440.\n" if $config{PollMinutes} < 1 || $config{PollMinutes} > 1440;
+        'poll-seconds=i' => \$config{PollSeconds},
+    ) && !@args or die "Usage: nitc-wifi install [--ssid NAME] [--portal-url URL] [--poll-seconds N]\n";
+    die "--poll-seconds must be between 10 and 86400.\n" if $config{PollSeconds} < 10 || $config{PollSeconds} > 86400;
     die "--ssid must not be empty.\n" if trim($config{Ssid}) eq '';
     die "--portal-url must be an http(s) URL on a private address or nitc.ac.in.\n"
         unless host_allowed(url_host($config{PortalUrl}), { private => 1 });
@@ -925,13 +945,15 @@ sub cmd_install {
 
     File::Path::make_path($DIR, "$HOME_DIR/Library/LaunchAgents");
     write_json("$DIR/config.json", \%config);
-    write_file($PLIST, plist_xml($config{PollMinutes}));
-    my ($line) = step('Checking the connection (up to a minute)', \&run_check);
+    write_file($PLIST, plist_xml($config{PollSeconds}));
+    my @check = ('Checking the connection (up to a minute)', \&run_check);
+    my ($line, undef, $unknown) = step(@check);
+    ($line) = step(@check) if offer_trust($unknown);
     print "  Result: $line\n";
     step('Starting the background check', \&load_agent);
     print <<"DONE";
 
-Installed. It signs you in automatically and checks every $config{PollMinutes} min.
+Installed. It signs you in automatically and checks every $config{PollSeconds} seconds.
 
   Status:     ~/.nitc-wifi/nitc-wifi status
   Sign in:    ~/.nitc-wifi/nitc-wifi run
@@ -961,7 +983,7 @@ sub cmd_status {
         [ 'Wi-Fi now', !$connected ? 'not connected' : $ssid ne '' ? $ssid : 'connected (macOS hides the network name)' ],
         [ 'Internet', $internet ],
         [ 'Portal', $config->{PortalUrl} ],
-        [ 'Background check', $loaded == 0 ? "on, every $config->{PollMinutes} min" : 'off (run the installer again)' ],
+        [ 'Background check', $loaded == 0 ? "on, every $config->{PollSeconds} seconds" : 'off (run the installer again)' ],
         [ 'Saved login', defined $username ? $username : 'missing (run the installer again)' ],
         [ 'Last check', $when->($state->{UpdatedAt}) . ($state->{LastStatus} ? " ($state->{LastStatus})" : '') ],
         [ 'Last sign-in', $when->($state->{LastSignedInAt}) ],
