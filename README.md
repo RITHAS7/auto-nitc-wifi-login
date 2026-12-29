@@ -39,6 +39,7 @@ This is an unofficial project, not affiliated with NITC. Use it only with your o
 - **Standard mode:** no administrator rights.
 - **Full mode:** administrator rights for the installer, plus Location services and "Let desktop apps access your location" enabled (Settings -> Privacy & security -> Location, or run `start ms-settings:privacy-location`). Windows requires this for listing visible Wi-Fi networks and for active switching.
 - Python 3 only for the mock portal used by the integration tests (not needed to run the app).
+- WSL is optional and only needed if you want to launch the installer or run the tests from WSL; the app itself always runs on Windows.
 
 ## Quick start
 
@@ -56,47 +57,50 @@ The mode is chosen only by whether the installer process is running elevated (as
 
 Rerunning the installer in the other mode updates the task run level and the `ActiveConnect` setting. If in doubt, Standard works whenever Windows already connects to `MBH2_WiFi` by itself.
 
+### Get the code
+
+Download the repository from **https://github.com/RITHAS7/auto-nitc-wifi-login** (`Code` -> `Download ZIP` and extract it), or clone it:
+
+```powershell
+git clone https://github.com/RITHAS7/auto-nitc-wifi-login.git
+```
+
+Open the repository folder on Windows (for example `C:\Temp\auto-nitc-wifi-login`). The installer and all app files are in the top level of that folder.
+
 ### Install from Windows
 
-Use the repository folder (or a copy on Windows, e.g. `C:\Temp\autowifilogin`):
+From the repository folder:
 
-- **Full mode (recommended):** right-click `install.cmd` and choose **Run as administrator**. On Windows 11 you may need **Show more options** first. In an already elevated PowerShell/Command Prompt you can also run `.\install.cmd` or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-NitcWifi.ps1`.
-- **Standard mode:** double-click `install.cmd`.
+- **Standard mode (recommended for most laptops):** double-click `install.cmd`. No administrator rights are needed.
+- **Full mode (optional):** only needed if Windows does not switch to `MBH2_WiFi` on its own. Right-click `install.cmd` and choose **Run as administrator**. On Windows 11 you may need **Show more options** first. In an already elevated PowerShell/Command Prompt you can also run `.\install.cmd` or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-NitcWifi.ps1`.
 
 The `.cmd` wrappers pause at the end so you can read the output. Approve the UAC prompt with **your own account** (same user, elevated token), not a different administrator's credentials. If the elevated process belongs to a different account than the signed-in user, the installer stops before changing anything; see Troubleshooting.
 
-### Install from WSL2
+### Install from WSL2 (optional)
 
-The repository is at `/home/rithas/Code/autowifilogin`; Windows sees it as `\\wsl.localhost\Ubuntu\home\rithas\Code\autowifilogin`. WSL only launches the installer and runs the mock/tests. The installed app runs entirely on Windows in `%LOCALAPPDATA%\NitcWifi`.
-
-**Full mode from WSL** (UAC prompt appears on Windows; the command launches `install.cmd` elevated):
-
-```bash
-powershell.exe -NoProfile -Command 'Start-Process -FilePath "cmd.exe" -Verb RunAs -ArgumentList "/c","\\wsl.localhost\Ubuntu\home\rithas\Code\autowifilogin\install.cmd"'
-```
-
-If the elevated installer cannot read the `\\wsl.localhost` share, copy the repo to a Windows folder first. This is the most reliable route for an elevated install:
-
-```bash
-mkdir -p /mnt/c/Temp/autowifilogin
-cp -r /home/rithas/Code/autowifilogin/. /mnt/c/Temp/autowifilogin/
-powershell.exe -NoProfile -Command 'Start-Process -FilePath "cmd.exe" -Verb RunAs -ArgumentList "/c","C:\Temp\autowifilogin\install.cmd"'
-```
-
-Alternatively open the folder in Explorer and right-click `install.cmd` -> **Run as administrator**:
-
-```bash
-explorer.exe '\\wsl.localhost\Ubuntu\home\rithas\Code\autowifilogin'
-```
+WSL is only needed to launch the installer or run tests; the installed app runs entirely on Windows in `%LOCALAPPDATA%\NitcWifi`. Run these commands from the repository folder inside WSL.
 
 **Standard mode from WSL** (non-elevated, so `ActiveConnect` is false and the task runs with limited rights):
 
 ```bash
-cd /home/rithas/Code/autowifilogin
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w ./Install-NitcWifi.ps1)"
 ```
 
 If the WSL terminal itself was started elevated, this becomes a Full install. `-ExecutionPolicy Bypass` applies only to that PowerShell process; you do not need to change the machine policy.
+
+**Full mode from WSL** (a UAC prompt appears on Windows): the most reliable route is to copy the repository to a local Windows folder first, then launch its `install.cmd` elevated:
+
+```bash
+mkdir -p /mnt/c/Temp/auto-nitc-wifi-login
+cp -r . /mnt/c/Temp/auto-nitc-wifi-login/
+powershell.exe -NoProfile -Command 'Start-Process -FilePath "cmd.exe" -Verb RunAs -ArgumentList "/c","C:\Temp\auto-nitc-wifi-login\install.cmd"'
+```
+
+Alternatively open the repository folder in Explorer and right-click `install.cmd` -> **Run as administrator**:
+
+```bash
+explorer.exe .
+```
 
 ### What the installer prompts for and stores
 
@@ -277,7 +281,7 @@ At the time of writing, the unit suite reports 266 assertions passing on Windows
 
 - WSL is used only for development, launching the installer, and running the mock portal/tests. Runtime code must run in Windows PowerShell 5.1 on Windows; do not run the installer with Linux `pwsh`.
 - If PowerShell blocks scripts, pass `-ExecutionPolicy Bypass` for that invocation only (as shown above). The `.cmd` wrappers and the scheduled task already do this; no machine-wide policy change is needed.
-- `\\wsl.localhost\...` paths work for normal installs, but elevated processes and `netsh` are more reliable with a local Windows path. If anything looks for a file and cannot find it, copy the repo to e.g. `C:\Temp\autowifilogin` and run from there. Once installed, the app does not use the repo or WSL path at all.
+- `\\wsl.localhost\...` paths work for normal installs, but elevated processes and `netsh` are more reliable with a local Windows path. If anything looks for a file and cannot find it, copy the repo to e.g. `C:\Temp\auto-nitc-wifi-login` and run from there. Once installed, the app does not use the repo or WSL path at all.
 
 ## Security and disclaimer
 
