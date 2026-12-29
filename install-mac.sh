@@ -1,7 +1,7 @@
 #!/bin/bash
 # NITC WiFi Auto Login - macOS installer.
 #
-#   curl -fsSL --connect-timeout 10 https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/install-mac.sh | bash
+#   echo "Downloading from GitHub..."; curl -fsSL --connect-timeout 10 https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/install-mac.sh | bash
 #
 # Options are passed on to "nitc-wifi install", for example:
 #   curl -fsSL <url> | bash -s -- --poll-minutes 5
@@ -22,7 +22,7 @@ main() {
     local source_file="${BASH_SOURCE[0]:-}"
     local local_app="" new_app
 
-    echo "NITC WiFi Auto Login installer started."
+    printf '\nInstalling NITC WiFi Auto Login\n\n'
     [ "$(uname -s)" = "Darwin" ] || fail "This installer is for macOS. On Windows, use install.cmd."
     [ "$(id -u)" -ne 0 ] || fail "Run this as your normal user, without sudo."
     [ -x /usr/bin/perl ] || fail "/usr/bin/perl is missing; it normally ships with macOS."
@@ -38,13 +38,14 @@ main() {
     if [ -n "$local_app" ] && [ -f "$local_app" ]; then
         cp "$local_app" "$new_app"
     else
-        echo "Downloading NITC WiFi Auto Login..."
-        /usr/bin/curl -fsSL --connect-timeout 10 --max-time 60 "$base_url/mac/nitc-wifi" -o "$new_app" ||
+        echo "Downloading the app from GitHub..."
+        /usr/bin/curl -fL --progress-bar --connect-timeout 10 --max-time 60 "$base_url/mac/nitc-wifi" -o "$new_app" ||
             fail "No internet access. Sign in to the WiFi portal in your browser (or use a phone hotspot), then run this again."
     fi
     /usr/bin/perl -c "$new_app" >/dev/null 2>&1 || fail "The downloaded file is damaged. Please try again."
     chmod 700 "$new_app"
     mv -f "$new_app" "$install_dir/nitc-wifi"
+    echo "✓ App downloaded"
 
     "$install_dir/nitc-wifi" install "$@"
 }

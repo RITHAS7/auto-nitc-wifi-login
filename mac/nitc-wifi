@@ -741,12 +741,11 @@ sub load_config {
     return { %DEFAULTS, %$config };
 }
 
-sub cmd_run {
+sub run_check {
     my $config = load_config();
     open my $lock, '>', "$DIR/lock" or die "Could not open the lock file: $!\n";
     if (!flock $lock, LOCK_EX | LOCK_NB) {
-        print "NITC WiFi: another check is already running.\n";
-        return 0;
+        return ('another check is already running.', 0);
     }
     # Last resort if a system command hangs; a login has its own 90 s budget.
     local $SIG{ALRM} = sub { die "timed out\n" };
@@ -760,6 +759,11 @@ sub cmd_run {
     alarm 0;
     $state->{UpdatedAt} = time;
     write_json("$DIR/state.json", $state);
+    return ($line, $code);
+}
+
+sub cmd_run {
+    my ($line, $code) = run_check();
     print "NITC WiFi: $line\n";
     return $code;
 }
@@ -839,6 +843,32 @@ sub ask {
     return $answer;
 }
 
+# Runs $work behind a spinner (in a terminal) and ends with a tick or a cross.
+sub step {
+    my ($label, $work) = @_;
+    my $spinner;
+    if (-t STDOUT) {
+        $spinner = fork;
+        if (defined $spinner && !$spinner) {
+            for (my $turn = 0; getppid() != 1; $turn++) {
+                syswrite STDOUT, "\r" . substr('|/-\\', $turn % 4, 1) . " $label...";
+                Time::HiRes::sleep(0.15);
+            }
+            POSIX::_exit(0);
+        }
+    }
+    my @result = eval { $work->() };
+    my $error = $@;
+    if ($spinner) {
+        kill 'KILL', $spinner;
+        waitpid $spinner, 0;
+        print "\r\e[K";
+    }
+    print $error ? '✗' : '✓', " $label\n";
+    die $error if $error;
+    return @result;
+}
+
 sub load_agent {
     my $domain = "gui/$<";
     run_cmd(undef, 'launchctl', 'bootout', "$domain/$LABEL");
@@ -877,17 +907,16 @@ sub cmd_install {
         die "The username must not be empty.\n" if $username eq '';
         $password = ask('NITC password (hidden): ', 1);
         die "The password must not be empty.\n" if $password eq '';
-        print "Saving your login. If macOS asks for permission, allow it.\n";
-        save_credentials($username, $password);
-        print "Saved your login in the macOS Keychain.\n";
+        step('Saving your login in the macOS Keychain', sub { save_credentials($username, $password) });
     }
 
     # Best effort: macOS may refuse this for accounts that are not admin.
     my $device = wifi_device();
     my $joins = $device ne '' && network_saved($device, $config{Ssid});
     if ($device ne '' && !$joins) {
-        print "Adding $config{Ssid} to your saved networks...\n";
-        run_cmd(undef, 'networksetup', '-addpreferredwirelessnetworkatindex', $device, $config{Ssid}, 0, 'OPEN');
+        step("Adding $config{Ssid} to your Wi-Fi networks", sub {
+            run_cmd(undef, 'networksetup', '-addpreferredwirelessnetworkatindex', $device, $config{Ssid}, 0, 'OPEN');
+        });
         $joins = $config{AddedNetwork} = network_saved($device, $config{Ssid}) ? JSON::PP::true() : JSON::PP::false();
     }
     print $joins
@@ -897,10 +926,9 @@ sub cmd_install {
     File::Path::make_path($DIR, "$HOME_DIR/Library/LaunchAgents");
     write_json("$DIR/config.json", \%config);
     write_file($PLIST, plist_xml($config{PollMinutes}));
-    print "Checking the connection now (this can take a minute)...\n";
-    cmd_run();
-    print "Starting the background check...\n";
-    load_agent();
+    my ($line) = step('Checking the connection (up to a minute)', \&run_check);
+    print "  Result: $line\n";
+    step('Starting the background check', \&load_agent);
     print <<"DONE";
 
 Installed. It signs you in automatically and checks every $config{PollMinutes} min.
