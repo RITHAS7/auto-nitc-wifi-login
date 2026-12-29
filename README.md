@@ -1,8 +1,41 @@
-# NITC WiFi Auto Login (Windows)
+# NITC WiFi Auto Login (Windows and macOS)
 
-Automatically connects a Windows 10/11 laptop to **MBH2_WiFi** and signs in to the NITC captive portal. It keeps checking in the background and signs in again when the portal session expires.
+Automatically connects a Windows 10/11 laptop or a Mac to **MBH2_WiFi** and signs in to the NITC captive portal. It keeps checking in the background and signs in again when the portal session expires.
 
 This is an unofficial project, not affiliated with NITC. Use it only with your own NITC account and in line with NITC's network policy. It is released under the MIT License (see `LICENSE`).
+
+## macOS
+
+Paste this into the Terminal app and press Return:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/install-mac.sh | bash
+```
+
+It asks for your NITC username and password, then signs you in automatically from then on. It needs no administrator password, Homebrew or Python. You need internet access while installing (sign in to the portal in a browser once, or use a hotspot).
+
+| To | Run |
+| --- | --- |
+| See the status and recent log | `~/.nitc-wifi/nitc-wifi status` |
+| Sign in right now | `~/.nitc-wifi/nitc-wifi run` |
+| Change the username or password | `~/.nitc-wifi/nitc-wifi install` |
+| Remove everything | `~/.nitc-wifi/nitc-wifi uninstall` |
+
+To update, paste the install command again. From a clone, run `./install-mac.sh`. Options: `--ssid`, `--portal-url` and `--poll-minutes`, for example `curl -fsSL <url> | bash -s -- --poll-minutes 5`.
+
+**How it works.** A per-user LaunchAgent checks the connection at login, when the network changes and every 2 minutes. If the portal is asking for a login, it signs in with the same logic as the Windows version. Requests are bound to the Wi-Fi adapter, so a VPN or Ethernet does not get in the way.
+
+**Your password** is stored in your macOS login Keychain. It is never written to a file, the log or a command line. As with a browser login, it goes to the portal over plain HTTP. Programs running as your user can read this Keychain item.
+
+**Hidden network names.** macOS 15.6 and later do not tell command-line tools which Wi-Fi network you are on. When the name is hidden, your login is sent only to the configured portal (`172.20.28.1` by default) or `nitc.ac.in`. If your hostel uses another portal address, install with `--portal-url`.
+
+**If it does not work**
+
+- *It does not join the network:* join `MBH2_WiFi` once from the Wi-Fi menu and leave "Automatically join this network" on.
+- *Status says "... is not the NITC portal":* you are on another network, or your portal has a different address. For the second case, install with `--portal-url <address>`.
+- *`run` works but the background check does not:* look for an entry to allow in System Settings > Privacy & Security > Local Network.
+
+The rest of this README describes the Windows version.
 
 ## What it does
 
@@ -192,6 +225,14 @@ The mock resets its state before every scenario via `/reset`. It simulates ordin
 
 At the time of writing, the unit suite reports 266 assertions passing on Windows PowerShell 5.1 and the integration suite reports 130 assertions passing against the mock portal (0 failures each). The DPAPI and task-XML unit checks require Windows.
 
+### macOS tests
+
+```bash
+perl tests/run-mac-tests.pl
+```
+
+They start the mock portal themselves and use fake macOS commands, so they run on macOS or Linux without touching your Keychain or Wi-Fi settings. Needs Python 3 and curl.
+
 ## Troubleshooting
 
 ### It never connects to MBH2_WiFi
@@ -264,6 +305,9 @@ At the time of writing, the unit suite reports 266 assertions passing on Windows
 | `NitcWifi.Core.psm1` | Core module: paths, host allowlist, HTML form and redirect parsing, form filling, failure-text detection, connectivity probe, portal discovery and login, Wi-Fi adapter/SSID/connect via `netsh`, profile and task XML, DPAPI credential save/read, logging. |
 | `run-hidden.vbs` | Hidden launcher started by the Scheduled Task. |
 | `install.cmd`, `uninstall.cmd`, `status.cmd` | Repository wrappers that run the PowerShell scripts and pause. |
+| `install-mac.sh` | macOS installer behind the one-line command. |
+| `mac/nitc-wifi` | The whole macOS version: checks, login, install, status and uninstall. |
+| `tests/run-mac-tests.pl` | Tests for the macOS version. |
 | `tests/Run-Tests.ps1` | Unit tests for the core module (no network, no mock needed). |
 | `tests/Run-Integration.ps1` | Integration tests against the mock portal. |
 | `tests/mock_portal.py` | Mock captive portal (Python 3 stdlib, `127.0.0.1:18080`). |

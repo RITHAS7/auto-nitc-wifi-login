@@ -1,0 +1,51 @@
+#!/bin/bash
+# NITC WiFi Auto Login - macOS installer.
+#
+#   curl -fsSL https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/install-mac.sh | bash
+#
+# Options are passed on to "nitc-wifi install", for example:
+#   curl -fsSL <url> | bash -s -- --poll-minutes 5
+#
+# Needs only what macOS ships with. Do not run it with sudo.
+
+set -euo pipefail
+
+fail() {
+    printf 'ERROR: %s\n' "$1" >&2
+    exit 1
+}
+
+# Everything is in a function so that a partly downloaded script does nothing.
+main() {
+    local base_url="${NITC_WIFI_BASE_URL:-https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main}"
+    local install_dir="$HOME/.nitc-wifi"
+    local source_file="${BASH_SOURCE[0]:-}"
+    local local_app="" new_app
+
+    [ "$(uname -s)" = "Darwin" ] || fail "This installer is for macOS. On Windows, use install.cmd."
+    [ "$(id -u)" -ne 0 ] || fail "Run this as your normal user, without sudo."
+    [ -x /usr/bin/perl ] || fail "/usr/bin/perl is missing; it normally ships with macOS."
+
+    # Run from a clone: use the file next to this script. Piped: download it.
+    if [ -n "$source_file" ] && [ -f "$source_file" ]; then
+        local_app="$(cd "$(dirname "$source_file")" && pwd)/mac/nitc-wifi"
+    fi
+
+    mkdir -p "$install_dir"
+    chmod 700 "$install_dir"
+    new_app="$install_dir/nitc-wifi.new"
+    if [ -n "$local_app" ] && [ -f "$local_app" ]; then
+        cp "$local_app" "$new_app"
+    else
+        echo "Downloading NITC WiFi Auto Login..."
+        /usr/bin/curl -fsSL "$base_url/mac/nitc-wifi" -o "$new_app" ||
+            fail "Download failed. You need internet access to install; use a phone hotspot or sign in to the portal in a browser first."
+    fi
+    /usr/bin/perl -c "$new_app" >/dev/null 2>&1 || fail "The downloaded file is damaged. Please try again."
+    chmod 700 "$new_app"
+    mv -f "$new_app" "$install_dir/nitc-wifi"
+
+    "$install_dir/nitc-wifi" install "$@"
+}
+
+main "$@"

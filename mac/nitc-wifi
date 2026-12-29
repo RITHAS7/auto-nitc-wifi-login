@@ -1,0 +1,989 @@
+#!/usr/bin/perl
+# NITC WiFi Auto Login for macOS.
+#
+# One self-contained file. Uses only what macOS ships with: Perl and its core
+# modules, curl, security (Keychain), networksetup, ipconfig and launchctl.
+# The portal logic follows NitcWifi.Core.psm1, the Windows version.
+
+package NitcWifi;
+
+use strict;
+use warnings;
+use Fcntl qw(:flock);
+use File::Path ();
+use File::Temp ();
+use Getopt::Long ();
+use IPC::Open3 ();
+use JSON::PP ();
+use POSIX ();
+use Time::HiRes ();
+
+our $LABEL        = 'io.github.auto-nitc-wifi-login';
+our $KEYCHAIN     = 'auto-nitc-wifi-login';
+our $HOME_DIR     = $ENV{HOME} || (getpwuid($<))[7];
+our $DIR          = "$HOME_DIR/.nitc-wifi";
+our $PLIST        = "$HOME_DIR/Library/LaunchAgents/$LABEL.plist";
+our $MAX_LOG      = 512 * 1024;
+our $VERIFY_WAIT  = 1.2;
+our $LOGIN_BUDGET = 90;
+our $FIND_BUDGET  = 30;
+
+our %DEFAULTS = (
+    Ssid        => 'MBH2_WiFi',
+    PortalUrl   => 'http://172.20.28.1:8002/index.php?zone=hostelzone',
+    ProbeUrl    => 'http://connectivitycheck.gstatic.com/generate_204',
+    ProbeIpUrl  => 'http://1.1.1.1/',
+    PollMinutes => 2,
+);
+
+our %CMD = (
+    curl         => '/usr/bin/curl',
+    security     => '/usr/bin/security',
+    networksetup => '/usr/sbin/networksetup',
+    ipconfig     => '/usr/sbin/ipconfig',
+    launchctl    => '/bin/launchctl',
+);
+
+# Wi-Fi device that requests are bound to, so that a VPN, Ethernet or phone
+# tether can neither hide the portal nor receive the login.
+our $INTERFACE = '';
+
+# ---------------------------------------------------------------------------
+# Commands and files
+# ---------------------------------------------------------------------------
+
+# Runs a command without a shell. Returns (exit code, stdout and stderr).
+sub run_cmd {
+    my ($input, $name, @args) = @_;
+    my ($in, $out);
+    my $pid = eval { IPC::Open3::open3($in, $out, undef, $CMD{$name}, @args) };
+    return (127, "could not run $name") unless $pid;
+    local $SIG{PIPE} = 'IGNORE';
+    print {$in} $input if defined $input;
+    close $in;
+    my $text = do { local $/; <$out> };
+    waitpid($pid, 0);
+    my $code = ($? & 127) ? 128 + ($? & 127) : $? >> 8;
+    return ($code, defined $text ? $text : '');
+}
+
+sub trim {
+    my ($text) = @_;
+    $text = '' unless defined $text;
+    $text =~ s/^\s+|\s+$//g;
+    return $text;
+}
+
+sub one_line {
+    my ($text) = @_;
+    $text = trim($text);
+    $text =~ s/\s+/ /g;
+    $text =~ s/(password|passwd|pwd|auth_pass)=[^&\s]+/$1=***/gi;
+    return length($text) > 300 ? substr($text, 0, 300) . '...' : $text;
+}
+
+sub read_json {
+    my ($path) = @_;
+    open my $fh, '<', $path or return undef;
+    my $raw = do { local $/; <$fh> };
+    my $data = eval { JSON::PP->new->latin1->decode($raw) };
+    return ref $data eq 'HASH' ? $data : undef;
+}
+
+sub write_file {
+    my ($path, $text) = @_;
+    open my $fh, '>', "$path.tmp" or die "Could not write $path: $!\n";
+    print {$fh} $text;
+    close $fh or die "Could not write $path: $!\n";
+    rename "$path.tmp", $path or die "Could not write $path: $!\n";
+}
+
+sub write_json {
+    my ($path, $data) = @_;
+    write_file($path, JSON::PP->new->ascii->pretty->canonical->encode($data));
+}
+
+sub write_log {
+    my ($level, $message) = @_;
+    my $path = "$DIR/nitc-wifi.log";
+    rename $path, "$path.old" if (-s $path || 0) > $MAX_LOG;
+    open my $fh, '>>', $path or return;
+    print {$fh} POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime), " [$level] ", one_line($message), "\n";
+    close $fh;
+}
+
+# ---------------------------------------------------------------------------
+# URLs and the host allowlist
+# ---------------------------------------------------------------------------
+
+# Strict on purpose: anything curl could read differently from this parser
+# (user info, backslashes, IPv6, odd host characters) is rejected.
+sub parse_url {
+    my ($url) = @_;
+    return undef unless defined $url;
+    $url =~ s/#.*//s;
+    return undef unless $url =~ m{^(https?)://([A-Za-z0-9.\-]+)(?::(\d{1,5}))?(/[^?]*)?(\?.*)?$}is;
+    my ($scheme, $host, $port, $path, $query) = (lc $1, lc $2, $3, $4, $5);
+    $port = $scheme eq 'https' ? 443 : 80 unless defined $port;
+    $path = '/' unless defined $path;
+    $query = '' unless defined $query;
+    s/([\x00-\x20\x7f-\xff"\\])/sprintf '%%%02X', ord $1/ge for $path, $query;
+    my $default = $scheme eq 'https' ? 443 : 80;
+    my $origin = "$scheme://$host" . ($port == $default ? '' : ":$port");
+    return {
+        scheme => $scheme, host => $host, port => $port, path => $path,
+        query => $query, origin => $origin, url => $origin . $path . $query,
+    };
+}
+
+sub url_host {
+    my $parsed = parse_url($_[0]);
+    return $parsed ? $parsed->{host} : undef;
+}
+
+sub resolve_url {
+    my ($base, $relative) = @_;
+    my $rel = trim($relative);
+    $rel =~ s/#.*//s;
+    my $from = parse_url($base) or return undef;
+    return $from->{url} if $rel eq '';
+    my $target;
+    if ($rel =~ m{^[a-z][a-z0-9+.\-]*:}i) { $target = $rel }
+    elsif ($rel =~ m{^//}) { $target = "$from->{scheme}:$rel" }
+    elsif ($rel =~ m{^/})  { $target = $from->{origin} . $rel }
+    elsif ($rel =~ m{^\?}) { $target = $from->{origin} . $from->{path} . $rel }
+    else {
+        (my $folder = $from->{path}) =~ s{[^/]*$}{};
+        $target = $from->{origin} . $folder . $rel;
+    }
+    my $parsed = parse_url($target) or return undef;
+    my @parts;
+    my $path = $parsed->{path};
+    $path .= '/' if $path =~ m{/\.\.?$};
+    for my $part (split m{/}, substr($path, 1), -1) {
+        if ($part eq '..') { pop @parts }
+        elsif ($part ne '.') { push @parts, $part }
+    }
+    return $parsed->{origin} . '/' . join('/', @parts) . $parsed->{query};
+}
+
+sub url_encode {
+    my ($text) = @_;
+    $text =~ s/([^A-Za-z0-9\-._~])/sprintf '%%%02X', ord $1/ge;
+    return $text;
+}
+
+# %$policy: private => 1 also allows private, loopback and link-local IPv4;
+# hosts => [...] are extra exact hosts. nitc.ac.in is always allowed.
+sub host_allowed {
+    my ($host, $policy) = @_;
+    return 0 unless defined $host && $host ne '';
+    $host = lc $host;
+    return 1 if grep { defined $_ && lc $_ eq $host } @{ $policy->{hosts} || [] };
+    return 1 if $host =~ /(?:^|\.)nitc\.ac\.in\z/;
+    return 0 unless $policy->{private};
+    my $octet = qr/(?:0|[1-9]\d{0,2})/;
+    return 0 unless $host =~ /^($octet)\.($octet)\.($octet)\.($octet)\z/;
+    my ($a, $b) = ($1, $2);
+    return 0 if grep { $_ > 255 } $1, $2, $3, $4;
+    return ($a == 10 || $a == 127
+        || ($a == 172 && $b >= 16 && $b <= 31)
+        || ($a == 192 && $b == 168)
+        || ($a == 169 && $b == 254)) ? 1 : 0;
+}
+
+# ---------------------------------------------------------------------------
+# HTTP through curl
+# ---------------------------------------------------------------------------
+
+sub new_session {
+    my $dir = File::Temp->newdir('nitc-wifi-XXXXXXXX', TMPDIR => 1);
+    open my $fh, '>', "$dir/cookies" or die "Could not create a cookie file: $!\n";
+    close $fh;
+    return { dir => $dir, cookies => "$dir/cookies" };
+}
+
+# One request, no redirects followed. Everything goes to curl on standard
+# input so that credentials never show up in the process list.
+sub http_request {
+    my (%arg) = @_;
+    my $parsed = parse_url($arg{url})
+        or return { ok => 0, code => 0, body => '', error => 'Invalid URL.', url => $arg{url} };
+    my @config = (
+        'silent', 'include', 'globoff', 'http1.1',
+        'user-agent = "Mozilla/5.0 NitcWifi/1.0"',
+        'header = "Expect:"',
+        'header = "Cache-Control: no-cache"',
+        'max-filesize = 2097152',
+        sprintf('max-time = %.2f', $arg{timeout} || 5),
+        qq{url = "$parsed->{url}"},
+    );
+    push @config, qq{interface = "$INTERFACE"} if $INTERFACE ne '';
+    push @config, 'insecure' if $arg{insecure};
+    push @config, qq{referer = "$arg{referer}"} if $arg{referer};
+    push @config, map { qq{$_ = "$arg{session}{cookies}"} } qw(cookie cookie-jar) if $arg{session};
+    push @config, qq{data-raw = "$arg{body}"} if defined $arg{body};
+
+    # Talk to the portal directly; it is not reachable through a proxy.
+    local %ENV = %ENV;
+    delete @ENV{ grep { /_proxy$/i } keys %ENV };
+    my ($code, $raw) = run_cmd(join("\n", @config) . "\n", 'curl', '-q', '--config', '-');
+
+    my ($status, %headers);
+    while ($raw =~ s{^HTTP/[\d.]+ (\d{3})[^\n]*\n(.*?)\r?\n\r?\n}{}s || $raw =~ s{^HTTP/[\d.]+ (\d{3})[^\n]*\n()\r?\n}{}s) {
+        ($status, my $block) = ($1, $2);
+        %headers = ();
+        for my $line (split /\r?\n/, $block) {
+            $headers{ lc $1 } = trim($2) if $line =~ /^([^:]+):(.*)$/;
+        }
+        last if $status >= 200;
+    }
+    if (!$status) {
+        my %reason = (
+            6 => 'host name not found', 7 => 'could not connect',
+            28 => 'timed out', 35 => 'TLS error', 45 => 'Wi-Fi not ready',
+            52 => 'empty reply', 56 => 'connection lost', 60 => 'TLS certificate not trusted',
+        );
+        return { ok => 0, code => 0, body => '', url => $parsed->{url}, error => $reason{$code} || "curl error $code" };
+    }
+    return { ok => 1, code => $status, body => $raw, location => $headers{location}, url => $parsed->{url} };
+}
+
+# Follows redirects, but only between allowed hosts and before the deadline.
+sub portal_request {
+    my (%arg) = @_;
+    my ($url, $body, $referer) = @arg{qw(url body referer)};
+    my $last;
+    for my $hop (0 .. 6) {
+        my $host = url_host($url);
+        unless (host_allowed($host, $arg{policy})) {
+            return $last || { ok => 0, code => 0, body => '', url => $url, error => 'Host not allowed: ' . ($host || '?') };
+        }
+        my $timeout = $arg{deadline} - Time::HiRes::time();
+        return $last || { ok => 0, code => 0, body => '', url => $url, error => 'Time budget exceeded.' } if $timeout < 0.25;
+        $timeout = $arg{timeout} if $timeout > $arg{timeout};
+        # Campus portals often use self-signed certificates.
+        my $response = http_request(
+            url => $url, body => $body, referer => $referer, timeout => $timeout,
+            session => $arg{session}, insecure => 1,
+        );
+        return $response unless $response->{ok};
+        $last = $response;
+        return $response unless $response->{code} =~ /^3/ && $response->{location};
+        my $next = resolve_url($url, html_decode($response->{location}));
+        return $response unless host_allowed(url_host($next), $arg{policy});
+        # A GET login can carry credentials in its query: keep it out of Referer.
+        my $from = parse_url($url);
+        $referer = $from->{origin} . $from->{path};
+        ($url, $body) = ($next, undef);
+    }
+    return $last;
+}
+
+# ---------------------------------------------------------------------------
+# HTML
+# ---------------------------------------------------------------------------
+
+sub html_decode {
+    my ($text) = @_;
+    return '' unless defined $text;
+    my %named = (amp => '&', lt => '<', gt => '>', quot => '"', apos => "'", nbsp => ' ');
+    my $char = sub {
+        my ($number) = @_;
+        return '' if $number < 1 || $number > 0x10FFFF || ($number >= 0xD800 && $number <= 0xDFFF);
+        my $value = chr $number;
+        utf8::encode($value);
+        return $value;
+    };
+    $text =~ s/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|(amp|lt|gt|quot|apos|nbsp));/defined $1 ? $char->($1) : defined $2 ? $char->(hex $2) : $named{$3}/ge;
+    return $text;
+}
+
+my $TAG_BODY = qr/(?:"[^"]*"|'[^']*'|[^'">])*/;
+
+sub tag_attributes {
+    my ($text) = @_;
+    my %attr;
+    while ($text =~ /([^\s=\/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g) {
+        my ($name, $value) = (lc $1, defined $2 ? $2 : defined $3 ? $3 : defined $4 ? $4 : '');
+        $attr{$name} = html_decode($value) unless exists $attr{$name};
+    }
+    return \%attr;
+}
+
+sub strip_scripts {
+    my ($html) = @_;
+    $html =~ s{<(script|style)\b[^>]*>.*?</\1\s*>}{ }gis;
+    return $html;
+}
+
+sub html_inputs {
+    my ($html) = @_;
+    my @inputs;
+    while ($html =~ /<(input|button)\b($TAG_BODY)>/gi) {
+        my ($tag, $attr, $end) = (lc $1, tag_attributes($2), pos $html);
+        next if trim($attr->{name}) eq '';
+        my $type = lc trim($attr->{type});
+        $type = $tag eq 'button' ? 'submit' : 'text' if $type eq '';
+        my $label = '';
+        if ($tag eq 'button' && substr($html, $end) =~ m{^(.*?)</button\s*>}is) {
+            ($label = $1) =~ s/<[^>]*>/ /g;
+            $label = one_line(html_decode($label));
+        }
+        push @inputs, {
+            type => $type, name => $attr->{name}, label => $label,
+            value => defined $attr->{value} ? $attr->{value} : $label,
+            checked => exists $attr->{checked},
+        };
+    }
+    return \@inputs;
+}
+
+sub html_forms {
+    my ($html, $base) = @_;
+    # Portal pages often hold logout or redirect forms as JavaScript strings.
+    $html = strip_scripts($html);
+    my @forms;
+    while ($html =~ m{<form\b($TAG_BODY)>(.*?)(?:</form\s*>|\z)}gis) {
+        my ($attributes, $content) = ($1, $2);
+        my $attr = tag_attributes($attributes);
+        my $inputs = html_inputs($content);
+        push @forms, {
+            action => resolve_url($base, $attr->{action}),
+            method => lc(trim($attr->{method})) eq 'post' ? 'post' : 'get',
+            inputs => $inputs,
+            password => scalar(grep { $_->{type} eq 'password' } @$inputs),
+        };
+    }
+    if (!@forms) {
+        my $inputs = html_inputs($html);
+        push @forms, { action => $base, method => 'post', inputs => $inputs, password => 1 }
+            if grep { $_->{type} eq 'password' } @$inputs;
+    }
+    return @forms;
+}
+
+sub is_logout_form {
+    my ($form) = @_;
+    my $text = join ' ', $form->{action} || '', map { "$_->{name}=$_->{value} $_->{label}" } @{ $form->{inputs} };
+    return $text =~ /log[_-]?out|sign[_-]?out|disconnect/i;
+}
+
+sub html_redirect {
+    my ($html, $base) = @_;
+    while ($html =~ /<meta\b($TAG_BODY)>/gi) {
+        my $attr = tag_attributes($1);
+        next unless lc trim($attr->{'http-equiv'}) eq 'refresh' && defined $attr->{content};
+        my $target;
+        if ($attr->{content} =~ /\burl\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s;]+))/i) {
+            $target = defined $1 ? $1 : defined $2 ? $2 : $3;
+        } elsif ($attr->{content} =~ /;(.*)/s) {
+            ($target = trim($1)) =~ s/^(["'])(.*)\1$/$2/s;
+        }
+        return resolve_url($base, $target) if trim($target) ne '';
+    }
+    for my $pattern (
+        qr/location\s*\.\s*replace\s*\(\s*(["'])(.*?)\1/is,
+        qr/location\s*\.\s*assign\s*\(\s*(["'])(.*?)\1/is,
+        qr/\blocation(?:\s*\.\s*href)?\s*=(?!=)\s*(["'])(.*?)\1/is,
+    ) {
+        next unless $html =~ $pattern;
+        my $target = trim(html_decode($2));
+        return resolve_url($base, $target) if $target ne '';
+    }
+    return undef;
+}
+
+sub form_body {
+    my ($form, $username, $password) = @_;
+    my @inputs = @{ $form->{inputs} };
+    my @textual = grep { $_->{type} =~ /^(?:text|email|tel|number|search)$/ } @inputs;
+    my ($user) = grep { $_->{name} =~ /user|login|uid|email|name|id/i } @textual;
+    $user ||= $textual[0];
+    my @submits = grep { $_->{type} eq 'submit' } @inputs;
+    my ($submit) = grep { "$_->{value} $_->{label}" =~ /log\s*in|sign\s*in|accept|connect|continue|submit/i } @submits;
+    ($submit) = grep { "$_->{name} $_->{value} $_->{label}" !~ /cancel|reset|forgot/i } @submits unless $submit;
+
+    my @pairs;
+    for my $input (@inputs) {
+        my ($type, $value) = @$input{qw(type value)};
+        if ($user && $input == $user) { $value = $username }
+        elsif ($type eq 'password')   { $value = $password }
+        elsif ($type eq 'checkbox' || $type eq 'radio') {
+            next unless $input->{checked};
+            $value = 'on' if $value eq '';
+        }
+        elsif ($type eq 'submit') { next unless $submit && $input == $submit }
+        elsif ($type =~ /^(?:reset|button|file|image)$/) { next }
+        push @pairs, url_encode($input->{name}) . '=' . url_encode($value);
+    }
+    return join '&', @pairs;
+}
+
+sub is_login_failure {
+    my ($html) = @_;
+    my $text = strip_scripts($html);
+    $text =~ s/<[^>]*>/ /g;
+    $text = html_decode($text);
+    return $text =~ /(?:invalid|incorrect)\s+(?:username|password|credentials)|wrong\s+password|(?:authentication|login)\s+fail|access\s+denied|not\s+valid/i;
+}
+
+sub is_sophos {
+    my ($url, $body) = @_;
+    my $parsed = parse_url($url);
+    return ($parsed && $parsed->{port} == 8090) || "$url $body" =~ /httpclient\.html/i;
+}
+
+# ---------------------------------------------------------------------------
+# Connectivity probe, portal discovery and login
+# ---------------------------------------------------------------------------
+
+sub probe_once {
+    my ($url, $timeout) = @_;
+    my $response = http_request(url => $url, timeout => $timeout);
+    return { status => 'Failed', reason => $response->{error}, retry => 1 } unless $response->{ok};
+    my ($code, $body) = @$response{qw(code body)};
+    return { status => 'Online', reason => 'HTTP 204' } if $code == 204;
+    if ($code =~ /^3/ && $response->{location}) {
+        my $target = resolve_url($url, html_decode($response->{location}));
+        my ($from, $to) = (parse_url($url), parse_url($target));
+        return { status => 'Online', reason => 'HTTPS upgrade' }
+            if $to && $to->{host} eq $from->{host} && $from->{scheme} eq 'http' && $to->{scheme} eq 'https';
+        return { status => 'Captive', portal => $target, reason => 'HTTP redirect' };
+    }
+    my $redirect = html_redirect($body, $url);
+    return { status => 'Captive', portal => $redirect, reason => 'HTML redirect' } if $redirect;
+    return { status => 'Captive', portal => $url, reason => 'Password form' }
+        if grep { $_->{password} } html_forms($body, $url);
+    if ($code =~ /^2/) {
+        # A real generate_204 server never sends a page.
+        return { status => 'Captive', reason => 'Unexpected page' } if $url =~ /generate_204/ && trim($body) ne '';
+        return { status => 'Online', reason => "HTTP $code" };
+    }
+    return { status => 'Failed', reason => "HTTP $code", retry => $code =~ /^5/ };
+}
+
+sub probe {
+    my ($config, %opt) = @_;
+    my $timeout = $opt{timeout} || 5;
+    my $result = probe_once($config->{ProbeUrl}, $timeout);
+    if ($opt{retry} && $result->{status} eq 'Failed' && $result->{retry}) {
+        Time::HiRes::sleep(1);
+        $result = probe_once($config->{ProbeUrl}, $timeout);
+    }
+    if ($result->{status} eq 'Failed' && $result->{retry}) {
+        my $fallback = probe_once($config->{ProbeIpUrl}, $timeout);
+        $result = $fallback if $fallback->{status} ne 'Failed';
+    }
+    return $result;
+}
+
+sub find_portal {
+    my ($candidates, $policy) = @_;
+    my $deadline = Time::HiRes::time() + $FIND_BUDGET;
+    for my $url (@$candidates) {
+        last if Time::HiRes::time() >= $deadline;
+        next unless host_allowed(url_host($url), $policy);
+        my $response = portal_request(url => $url, policy => $policy, timeout => 4, deadline => $deadline, session => new_session());
+        next unless $response->{ok};
+        my ($final, $body) = @$response{qw(url body)};
+        return $final if is_sophos($final, $body) || html_redirect($body, $final)
+            || grep { $_->{password} } html_forms($body, $final);
+    }
+    return undef;
+}
+
+# Returns { success, message, page }.
+sub portal_login {
+    my ($start, $username, $password, $config, $policy) = @_;
+    my $overall = Time::HiRes::time() + $LOGIN_BUDGET;
+    my $rejection = 'Portal rejected the credentials.';
+    return { success => 0, message => 'Portal host not allowed: ' . (url_host($start) || '?') }
+        unless host_allowed(url_host($start), $policy);
+
+    my %common = (policy => $policy, timeout => 6, deadline => $overall - 8, session => new_session());
+    my ($url, $body, $page, $submitted, $message, %seen) = ($start);
+
+    # Sends a filled form. Returns the response, or nothing if it cannot.
+    my $send = sub {
+        my ($form) = @_;
+        if (!host_allowed(url_host($form->{action}), $policy)) {
+            $message = 'Portal form points to a host that is not allowed.';
+            return;
+        }
+        my $fill = form_body($form, $username, $password);
+        $submitted = 1 if $form->{password};
+        my $target = $form->{action};
+        $target .= ($target =~ /\?/ ? '&' : '?') . $fill if $form->{method} eq 'get';
+        my $response = portal_request(%common, url => $target, referer => $url,
+            $form->{method} eq 'get' ? () : (body => $fill));
+        if (!$response->{ok}) {
+            $message = "Portal request failed: $response->{error}";
+            return;
+        }
+        ($url, $body) = @$response{qw(url body)};
+        if (is_login_failure($body)) {
+            $message = $rejection;
+            return;
+        }
+        return $response;
+    };
+
+    for my $step (1 .. 8) {
+        if (!defined $body) {
+            my $response = portal_request(%common, url => $url);
+            if (!$response->{ok}) {
+                $message = "Portal request failed: $response->{error}" unless $submitted;
+                last;
+            }
+            ($url, $body) = @$response{qw(url body)};
+        }
+        if (is_sophos($url, $body)) {
+            last if $submitted;
+            $submitted = 1;
+            $page = $url;
+            my $response = portal_request(%common, url => parse_url($url)->{origin} . '/login.xml', referer => $url,
+                body => 'mode=191&username=' . url_encode($username) . '&password=' . url_encode($password)
+                    . '&a=' . int(Time::HiRes::time() * 1000) . '&producttype=0');
+            if (!$response->{ok}) {
+                $message = "Portal request failed: $response->{error}";
+                last;
+            }
+            my ($reply) = $response->{body} =~ m{<message\b[^>]*>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</message\s*>}is;
+            $message = $rejection if is_login_failure($response->{body})
+                || (defined $reply && $reply ne '' && $reply !~ /signed\s+in|logged\s+(?:in|on)|success|welcome/i);
+            last;
+        }
+        my @forms = html_forms($body, $url);
+        my ($login) = grep { $_->{password} } @forms;
+        if ($login) {
+            last if $submitted;
+            $page = $url;
+            $send->($login) or last;
+            next;
+        }
+        my $redirect = html_redirect($body, $url);
+        if ($redirect) {
+            last unless host_allowed(url_host($redirect), $policy);
+            ($url, $body) = ($redirect, undef);
+            next;
+        }
+        # Before the login only: a plain "accept the terms" page.
+        last if $submitted;
+        my ($terms) = grep { !is_logout_form($_) } @forms;
+        last unless $terms && !$seen{"$terms->{method} " . ($terms->{action} || '')}++;
+        $send->($terms) or last;
+    }
+
+    # Pages that build their form in JavaScript: post what pfSense expects.
+    if (!$submitted && host_allowed(url_host($config->{PortalUrl}), $policy)) {
+        $submitted = 1;
+        $page = $config->{PortalUrl};
+        undef $message;
+        my $response = portal_request(%common, url => $page,
+            body => 'auth_user=' . url_encode($username) . '&auth_pass=' . url_encode($password)
+                . '&redirurl=' . url_encode($config->{ProbeUrl}) . '&accept=Login');
+        if (!$response->{ok}) { $message = "Portal request failed: $response->{error}" }
+        elsif (is_login_failure($response->{body})) { $message = $rejection }
+    }
+
+    Time::HiRes::sleep($VERIFY_WAIT);
+    return { success => 1, message => 'Signed in.', page => $page }
+        if probe($config)->{status} eq 'Online';
+    return { success => 0, page => $page, message => $message || 'Submitted, but still offline.' };
+}
+
+# ---------------------------------------------------------------------------
+# macOS: Wi-Fi, Keychain
+# ---------------------------------------------------------------------------
+
+sub wifi_device {
+    my ($code, $text) = run_cmd(undef, 'networksetup', '-listallhardwareports');
+    return $text =~ /^Hardware Port: (?:Wi-Fi|AirPort)\s*\nDevice: (\w+)/m ? $1 : '';
+}
+
+# Returns (connected, SSID). The SSID is '' when macOS will not tell: since
+# macOS 15.6 it hides the network name from command-line tools.
+sub wifi_state {
+    my ($device) = @_;
+    my ($code, $address) = run_cmd(undef, 'ipconfig', 'getifaddr', $device);
+    return (0, '') if $code != 0 || trim($address) !~ /^\d+\.\d+\.\d+\.\d+$/;
+    my (undef, $summary) = run_cmd(undef, 'ipconfig', 'getsummary', $device);
+    return (1, $1) if $summary =~ /^\s*SSID : (.+?)\s*$/m && $1 !~ /^<.*redacted.*>$/i;
+    my (undef, $text) = run_cmd(undef, 'networksetup', '-getairportnetwork', $device);
+    return (1, $1) if $text =~ /^Current (?:Wi-Fi|AirPort) Network: (.+?)\s*$/m && $1 !~ /^<.*redacted.*>$/i;
+    return (1, '');
+}
+
+sub wifi_servers {
+    my ($device) = @_;
+    my (%seen, @servers);
+    for my $option (qw(router domain_name_server)) {
+        my ($code, $text) = run_cmd(undef, 'ipconfig', 'getoption', $device, $option);
+        push @servers, grep { !$seen{$_}++ } $text =~ /\b(\d{1,3}(?:\.\d{1,3}){3})\b/g if $code == 0;
+    }
+    return @servers;
+}
+
+sub network_saved {
+    my ($device, $ssid) = @_;
+    my (undef, $text) = run_cmd(undef, 'networksetup', '-listpreferredwirelessnetworks', $device);
+    return scalar grep { trim($_) eq $ssid } split /\n/, $text;
+}
+
+# The Keychain item holds hex of "username\0password": no quoting problems, and
+# the secret goes in on standard input instead of the command line.
+sub save_credentials {
+    my ($username, $password) = @_;
+    my $secret = unpack 'H*', "$username\0$password";
+    run_cmd("add-generic-password -U -a nitc -s $KEYCHAIN -w $secret\n", 'security', '-i');
+    my ($user, $pass) = read_credentials();
+    die "Could not save the password in your login Keychain. Unlock it in Keychain Access and try again.\n"
+        unless defined $user && $user eq $username && $pass eq $password;
+}
+
+sub read_credentials {
+    my ($code, $secret) = run_cmd(undef, 'security', 'find-generic-password', '-a', 'nitc', '-s', $KEYCHAIN, '-w');
+    return unless $code == 0 && trim($secret) =~ /^((?:[0-9a-f]{2})+)$/;
+    my ($username, $password) = split /\0/, pack('H*', $1), 2;
+    return unless defined $password && $username ne '';
+    return ($username, $password);
+}
+
+# ---------------------------------------------------------------------------
+# One check
+# ---------------------------------------------------------------------------
+
+# Returns (status line, exit code).
+sub check {
+    my ($config, $state) = @_;
+    my $ssid = $config->{Ssid};
+    my $previous = $state->{LastStatus} || '';
+
+    # Logs a repeated problem at most once per $minutes.
+    my $warn_once = sub {
+        my ($key, $minutes, $text) = @_;
+        return if ($state->{LastErrorKey} || '') eq $key && time - ($state->{LastErrorAt} || 0) < $minutes * 60;
+        write_log('WARN', $text);
+        @$state{qw(LastErrorKey LastErrorAt)} = ($key, time);
+    };
+
+    my $device = wifi_device();
+    if ($device eq '') {
+        $warn_once->('no-adapter', 15, 'No Wi-Fi adapter found.');
+        return ('no Wi-Fi adapter found.', 0);
+    }
+    my ($connected, $current) = wifi_state($device);
+    if (!$connected || ($current ne '' && $current ne $ssid)) {
+        my $shown = $current ne '' ? $current : 'none';
+        write_log('INFO', "Waiting for $ssid (current: $shown).")
+            if $previous ne 'NotConnected' || ($state->{LastSsid} || '') ne $current;
+        @$state{qw(LastStatus LastSsid)} = ('NotConnected', $current);
+        return ("waiting for $ssid (current: $shown).", 0);
+    }
+
+    # When macOS hides the network name this could be any network, so only the
+    # configured portal and nitc.ac.in may see the password.
+    my $verified = $current eq $ssid;
+    my $network = $verified ? $ssid : 'Wi-Fi (macOS hides the network name)';
+    my $policy = { private => $verified, hosts => [ url_host($config->{PortalUrl}) ] };
+    $state->{LastSsid} = $current;
+    local $INTERFACE = $device if $INTERFACE eq '';
+
+    my $probe = probe($config, retry => 1);
+    if ($probe->{status} eq 'Online') {
+        write_log('INFO', "Online on $network.") if $previous ne 'Online';
+        delete @$state{qw(LastErrorKey LastErrorAt)};
+        $state->{LastStatus} = 'Online';
+        return ("online on $network.", 0);
+    }
+
+    my $portal = $probe->{portal};
+    if (!host_allowed(url_host($portal), $policy)) {
+        my @candidates = grep { defined } $state->{LearnedPortalUrl}, $config->{PortalUrl};
+        push @candidates, map { ("http://$_:8002/", "http://$_:8000/", "http://$_/") } wifi_servers($device) if $verified;
+        my %seen;
+        $portal = find_portal([ grep { !$seen{$_}++ } @candidates ], $policy);
+    }
+    if (!$portal) {
+        $state->{LastStatus} = 'Failed';
+        if ($probe->{portal}) {
+            my $host = url_host($probe->{portal}) || 'an unknown host';
+            my $text = "Login page at $host is not the NITC portal; nothing was sent to it.";
+            $warn_once->('foreign-portal', 15, $text);
+            return ($text, 0);
+        }
+        $warn_once->('no-portal', 15, "No internet and no login portal reachable ($probe->{reason}).");
+        return ('offline; no login portal reachable.', 0);
+    }
+
+    my ($username, $password) = read_credentials();
+    if (!defined $username) {
+        $warn_once->('credentials', 15, 'Could not read the saved login from the Keychain. Run "nitc-wifi install" again.');
+        $state->{LastStatus} = 'CredentialError';
+        return ('could not read the saved login from the Keychain.', 1);
+    }
+    my $login = portal_login($portal, $username, $password, $config, $policy);
+    if (!$login->{success}) {
+        $warn_once->('login-failed', 10, "Login failed: $login->{message}");
+        $state->{LastStatus} = 'LoginFailed';
+        return ("login failed: $login->{message}", 1);
+    }
+    write_log('INFO', "Signed in to $network.");
+    $state->{LearnedPortalUrl} = $login->{page} if $login->{page};
+    delete @$state{qw(LastErrorKey LastErrorAt)};
+    @$state{qw(LastStatus LastSignedInAt)} = ('Online', time);
+    return ("signed in to $network.", 0);
+}
+
+sub load_config {
+    my $config = read_json("$DIR/config.json") or die "Not installed for this user. Run the installer first.\n";
+    return { %DEFAULTS, %$config };
+}
+
+sub cmd_run {
+    my $config = load_config();
+    open my $lock, '>', "$DIR/lock" or die "Could not open the lock file: $!\n";
+    if (!flock $lock, LOCK_EX | LOCK_NB) {
+        print "NITC WiFi: another check is already running.\n";
+        return 0;
+    }
+    # Last resort if a system command hangs; a login has its own 90 s budget.
+    local $SIG{ALRM} = sub { die "timed out\n" };
+    alarm 170;
+    my $state = read_json("$DIR/state.json") || {};
+    my ($line, $code) = eval { check($config, $state) };
+    if ($@) {
+        ($line, $code) = ('unexpected error: ' . one_line($@), 1);
+        write_log('ERROR', $line);
+    }
+    alarm 0;
+    $state->{UpdatedAt} = time;
+    write_json("$DIR/state.json", $state);
+    print "NITC WiFi: $line\n";
+    return $code;
+}
+
+# ---------------------------------------------------------------------------
+# Install, status, uninstall
+# ---------------------------------------------------------------------------
+
+sub xml_escape {
+    my ($text) = @_;
+    $text =~ s/&/&amp;/g;
+    $text =~ s/</&lt;/g;
+    $text =~ s/>/&gt;/g;
+    return $text;
+}
+
+# Runs at login, when the network changes and every few minutes.
+sub plist_xml {
+    my ($minutes) = @_;
+    my $program = xml_escape("$DIR/nitc-wifi");
+    my $seconds = $minutes * 60;
+    return <<"XML";
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/perl</string>
+        <string>$program</string>
+        <string>run</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>$seconds</integer>
+    <key>WatchPaths</key>
+    <array>
+        <string>/Library/Preferences/SystemConfiguration</string>
+        <string>/private/var/run/resolv.conf</string>
+    </array>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/dev/null</string>
+    <key>StandardErrorPath</key>
+    <string>/dev/null</string>
+</dict>
+</plist>
+XML
+}
+
+# The installer is usually piped into bash, so questions go to the terminal.
+sub ask {
+    my ($question, $hidden) = @_;
+    open my $tty, '+<', '/dev/tty' or die "No terminal to ask for your login. Run this in the Terminal app.\n";
+    my $restore;
+    my $terminal = POSIX::Termios->new;
+    local $SIG{INT} = sub { $restore->() if $restore; print {$tty} "\n"; exit 130 };
+    if ($hidden) {
+        $terminal->getattr(fileno $tty);
+        my $flags = $terminal->getlflag;
+        $restore = sub { $terminal->setlflag($flags); $terminal->setattr(fileno($tty), POSIX::TCSANOW()) };
+        $terminal->setlflag($flags & ~POSIX::ECHO());
+        $terminal->setattr(fileno($tty), POSIX::TCSANOW());
+    }
+    syswrite $tty, $question;
+    my $answer = <$tty>;
+    if ($hidden) {
+        $restore->();
+        syswrite $tty, "\n";
+    }
+    die "Cancelled.\n" unless defined $answer;
+    $answer =~ s/[\r\n]+\z//;
+    return $answer;
+}
+
+sub load_agent {
+    my $domain = "gui/$<";
+    run_cmd(undef, 'launchctl', 'bootout', "$domain/$LABEL");
+    run_cmd(undef, 'launchctl', 'enable', "$domain/$LABEL");
+    my ($code, $text);
+    # launchd can need a moment to finish unloading the previous version.
+    for my $attempt (1 .. 5) {
+        ($code, $text) = run_cmd(undef, 'launchctl', 'bootstrap', $domain, $PLIST);
+        return if $code == 0;
+        Time::HiRes::sleep(1) if $attempt < 5;
+    }
+    die 'Could not start the background check: ' . one_line($text) . "\n";
+}
+
+sub cmd_install {
+    my (@args) = @_;
+    my $saved = read_json("$DIR/config.json") || {};
+    my %config = (%DEFAULTS, %$saved);
+    Getopt::Long::GetOptionsFromArray(\@args,
+        'ssid=s'         => \$config{Ssid},
+        'portal-url=s'   => \$config{PortalUrl},
+        'poll-minutes=i' => \$config{PollMinutes},
+    ) && !@args or die "Usage: nitc-wifi install [--ssid NAME] [--portal-url URL] [--poll-minutes N]\n";
+    die "--poll-minutes must be between 1 and 1440.\n" if $config{PollMinutes} < 1 || $config{PollMinutes} > 1440;
+    die "--ssid must not be empty.\n" if trim($config{Ssid}) eq '';
+    die "--portal-url must be an http(s) URL on a private address or nitc.ac.in.\n"
+        unless host_allowed(url_host($config{PortalUrl}), { private => 1 });
+
+    print "\nNITC WiFi Auto Login\n\n";
+    my ($username, $password) = read_credentials();
+    if (defined $username && ask("Keep the saved login for $username? [Y/n] ") =~ /^\s*n/i) {
+        undef $username;
+    }
+    if (!defined $username) {
+        $username = trim(ask('NITC username: '));
+        die "The username must not be empty.\n" if $username eq '';
+        $password = ask('NITC password (hidden): ', 1);
+        die "The password must not be empty.\n" if $password eq '';
+        save_credentials($username, $password);
+        print "Saved your login in the macOS Keychain.\n";
+    }
+
+    # Best effort: macOS may refuse this for accounts that are not admin.
+    my $device = wifi_device();
+    my $joins = $device ne '' && network_saved($device, $config{Ssid});
+    if ($device ne '' && !$joins) {
+        run_cmd(undef, 'networksetup', '-addpreferredwirelessnetworkatindex', $device, $config{Ssid}, 0, 'OPEN');
+        $joins = $config{AddedNetwork} = network_saved($device, $config{Ssid}) ? JSON::PP::true() : JSON::PP::false();
+    }
+    print $joins
+        ? "Your Mac will join $config{Ssid} by itself when it is in range.\n"
+        : "Join $config{Ssid} once from the Wi-Fi menu; your Mac remembers it after that.\n";
+
+    File::Path::make_path($DIR, "$HOME_DIR/Library/LaunchAgents");
+    write_json("$DIR/config.json", \%config);
+    write_file($PLIST, plist_xml($config{PollMinutes}));
+    print "Checking the connection now...\n";
+    cmd_run();
+    load_agent();
+    print <<"DONE";
+
+Installed. It signs you in automatically and checks every $config{PollMinutes} min.
+
+  Status:     ~/.nitc-wifi/nitc-wifi status
+  Sign in:    ~/.nitc-wifi/nitc-wifi run
+  New login:  ~/.nitc-wifi/nitc-wifi install
+  Remove:     ~/.nitc-wifi/nitc-wifi uninstall
+
+DONE
+    return 0;
+}
+
+sub cmd_status {
+    my $config = load_config();
+    my $state = read_json("$DIR/state.json") || {};
+    my $when = sub { $_[0] ? POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime $_[0]) : 'never' };
+    my $device = wifi_device();
+    my ($connected, $ssid) = $device ne '' ? wifi_state($device) : (0, '');
+    my $internet = 'not checked';
+    if ($connected) {
+        local $INTERFACE = $device if $INTERFACE eq '';
+        my $probe = probe($config);
+        $internet = "$probe->{status} ($probe->{reason})";
+    }
+    my ($loaded) = run_cmd(undef, 'launchctl', 'print', "gui/$</$LABEL");
+    my ($username) = read_credentials();
+    my @rows = (
+        [ 'Network to join', $config->{Ssid} ],
+        [ 'Wi-Fi now', !$connected ? 'not connected' : $ssid ne '' ? $ssid : 'connected (macOS hides the network name)' ],
+        [ 'Internet', $internet ],
+        [ 'Portal', $config->{PortalUrl} ],
+        [ 'Background check', $loaded == 0 ? "on, every $config->{PollMinutes} min" : 'off (run the installer again)' ],
+        [ 'Saved login', defined $username ? $username : 'missing (run the installer again)' ],
+        [ 'Last check', $when->($state->{UpdatedAt}) . ($state->{LastStatus} ? " ($state->{LastStatus})" : '') ],
+        [ 'Last sign-in', $when->($state->{LastSignedInAt}) ],
+    );
+    printf "%-17s %s\n", "$_->[0]:", $_->[1] for @rows;
+    if (open my $fh, '<', "$DIR/nitc-wifi.log") {
+        my @lines = <$fh>;
+        splice @lines, 0, @lines - 10 if @lines > 10;
+        print "\nRecent log (~/.nitc-wifi/nitc-wifi.log):\n", map { "  $_" } @lines;
+    }
+    return 0;
+}
+
+sub cmd_uninstall {
+    my $config = read_json("$DIR/config.json") || {};
+    run_cmd(undef, 'launchctl', 'bootout', "gui/$</$LABEL");
+    unlink $PLIST;
+    if ($config->{AddedNetwork} && (my $device = wifi_device())) {
+        run_cmd(undef, 'networksetup', '-removepreferredwirelessnetwork', $device, $config->{Ssid});
+    }
+    run_cmd(undef, 'security', 'delete-generic-password', '-a', 'nitc', '-s', $KEYCHAIN);
+    File::Path::remove_tree($DIR);
+    my @left = grep { -e } $PLIST, $DIR;
+    push @left, 'the saved login in Keychain Access' if read_credentials();
+    if (@left) {
+        print 'Could not remove: ', join(', ', @left), "\n";
+        return 1;
+    }
+    print "NITC WiFi Auto Login was removed.\n";
+    return 0;
+}
+
+sub main {
+    my ($command, @args) = @_;
+    umask 077;
+    $| = 1;
+    my %commands = (install => \&cmd_install, run => \&cmd_run, status => \&cmd_status, uninstall => \&cmd_uninstall);
+    my $handler = $commands{ $command || '' };
+    if (!$handler) {
+        print "Usage: nitc-wifi install | run | status | uninstall\n";
+        return $command && $command =~ /^(?:-h|--help|help)$/ ? 0 : 2;
+    }
+    if ($> == 0) {
+        print STDERR "Run this as your normal user, without sudo.\n";
+        return 1;
+    }
+    my $code = eval { $handler->(@args) };
+    if ($@) {
+        print STDERR "ERROR: $@";
+        return 1;
+    }
+    return $code;
+}
+
+exit main(@ARGV) unless caller;
+1;
