@@ -1,0 +1,8 @@
+[Unit]
+Description=NITC WiFi Auto Login (Standard mode)
+ConditionPathExists=@CONFIG_PATH@
+
+[Service]
+Type=oneshot
+ExecStart=@BIN_PATH@ run --mode standard
+TimeoutStartSec=180

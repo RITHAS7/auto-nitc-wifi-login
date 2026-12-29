@@ -1,0 +1,4 @@
+#!/bin/sh
+# Managed by nitc-wifi. Starts the Full-mode service when the network is routable.
+systemctl start --no-block nitc-wifi.service >/dev/null 2>&1 || true
+exit 0

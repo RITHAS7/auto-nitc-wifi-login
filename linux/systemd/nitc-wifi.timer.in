@@ -1,0 +1,11 @@
+[Unit]
+Description=Check NITC WiFi login every @POLL_MINUTES@ minute(s)
+
+[Timer]
+@TIMER_TRIGGER@
+OnUnitActiveSec=@POLL_MINUTES@min
+AccuracySec=15s
+Unit=nitc-wifi.service
+
+[Install]
+WantedBy=timers.target

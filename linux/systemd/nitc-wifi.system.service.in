@@ -1,0 +1,10 @@
+[Unit]
+Description=NITC WiFi Auto Login (Full mode)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@CONFIG_PATH@
+
+[Service]
+Type=oneshot
+ExecStart=@BIN_PATH@ run --mode full
+TimeoutStartSec=180
