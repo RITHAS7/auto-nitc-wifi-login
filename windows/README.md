@@ -42,6 +42,22 @@ This is an unofficial project, not affiliated with NITC. Use it only with your o
 
 ## Quick start
 
+### One-line install from GitHub
+
+Open PowerShell (normal user; no administrator rights needed) and run:
+
+```powershell
+irm https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/windows/install.ps1 | iex
+```
+
+Or from Command Prompt or the Run dialog:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/windows/install.ps1 | iex"
+```
+
+The bootstrap installer downloads a temporary copy of the Windows app from GitHub, runs the normal installer from it, and removes the temporary copy when done. It prompts for your NITC username and password as usual.
+
 ### Get the code
 
 Download the repository from **https://github.com/RITHAS7/auto-nitc-wifi-login** (`Code` -> `Download ZIP` and extract it), or clone it:
@@ -58,6 +74,7 @@ From the `windows` folder:
 
 - Double-click `install.cmd`, or run `.\install.cmd` normally. No administrator rights are needed.
 - In an already open PowerShell/Command Prompt you can also run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-NitcWifi.ps1`.
+- You can also run `.\install.ps1` directly from the folder; it uses the local files instead of downloading them.
 
 The `.cmd` wrappers pause at the end so you can read the output.
 
@@ -238,6 +255,7 @@ Both suites should finish with 0 failures; the DPAPI and task-XML unit checks re
 
 | Path | Purpose |
 | --- | --- |
+| `windows/install.ps1` | One-line bootstrap installer. Runs the local installer from a clone, or downloads a temporary copy from GitHub and cleans it up. |
 | `windows/Install-NitcWifi.ps1` | Installer. Prompts for credentials, validates the portal host, writes config, copies app files, installs the Wi-Fi profile, saves DPAPI credentials, registers and starts the limited per-user task. |
 | `windows/Uninstall-NitcWifi.ps1` | Removes the task, the Wi-Fi profile and the install folder, and cleans up legacy elevated settings when found. |
 | `windows/NitcWifi.ps1` | Scheduled task entry point: one check/login attempt per run, prints one status line. |

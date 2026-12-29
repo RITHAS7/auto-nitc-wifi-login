@@ -36,11 +36,22 @@ stops with a clear error. You can override detection with
 
 ## Install
 
-From the `linux/` directory:
+From any terminal with internet access:
+
+```bash
+echo "Downloading from GitHub..."; curl -fsSL --connect-timeout 10 https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/linux/install.sh | sudo bash
+```
+
+Or from the `linux/` directory in a clone:
 
 ```bash
 sudo ./install.sh
 ```
+
+The one-line installer downloads a temporary copy of the repository from
+GitHub, installs from its `linux/` directory, and removes the temporary copy
+when it finishes. Interactive prompts use your terminal, so run it from a
+terminal inside your desktop session.
 
 The installer runs as root only for the installation steps and sets everything
 up for the desktop user who invoked `sudo` (`SUDO_USER`). The timer and the
@@ -83,9 +94,12 @@ sudo ./install.sh [--user USER] [--ssid SSID] [--profile-name NAME]
   from the keyring and offered as `Keep existing saved credentials? [Y/n]`;
   pressing Enter keeps them. `--keep-credentials` selects this without a prompt.
   Existing state and logs under `~/.local/state/nitc-wifi/` are preserved.
+- When using the one-line installer, pass options after `bash -s --`, for
+  example `curl -fsSL https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/linux/install.sh | sudo bash -s -- --poll-minutes 5`.
 - `--password-stdin` reads the password from standard input on one line, which
-  is useful for non-interactive installs. The password is never passed as a
-  command-line argument.
+  is useful for non-interactive installs from a clone. The password is never
+  passed as a command-line argument. It cannot be combined with the one-line
+  installer because the script itself arrives on standard input.
 - `--portal-url` must use an allowed NITC/private host (`nitc.ac.in`,
   `*.nitc.ac.in`, private IPv4 ranges, loopback, link-local).
 - `--poll-minutes` defaults to 2 (allowed range 1-1440).
@@ -182,7 +196,8 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. python3 -m unittest discover -s tests -v
 Unit tests cover portal parsing/login scenarios, config/state/log/redaction,
 backends with fake commands, credentials with injected runners, runner flow,
 installer/uninstaller in temporary root directories (including legacy cleanup
-and re-run behavior), and CLI helpers. `tests/mock_portal.py` is a standalone
+and re-run behavior), the `install.sh` local and one-line bootstrap modes, and
+CLI helpers. `tests/mock_portal.py` is a standalone
 copy of the mock portal used by the Windows and macOS test suites so the Linux
 tests do not depend on the other platform folders.
 

@@ -31,6 +31,7 @@ under the MIT License (see `LICENSE`).
 |-- .gitignore
 |-- windows/               # Windows implementation and Windows guide
 |   |-- README.md
+|   |-- install.ps1         # One-line bootstrap installer
 |   |-- Install-NitcWifi.ps1
 |   |-- Uninstall-NitcWifi.ps1
 |   |-- NitcWifi.ps1
@@ -72,14 +73,21 @@ command.
 
 ## Quick start: Windows
 
-From the `windows` folder in the repository:
+From any PowerShell (no administrator rights needed):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/windows/install.ps1 | iex"
+```
+
+Or from a clone, inside the `windows` folder:
 
 ```powershell
 cd windows
 .\install.cmd
 ```
 
-- Double-click `windows\install.cmd` or run `.\install.cmd` normally. No
+- The one-line installer downloads the Windows app files to a temporary folder,
+  runs the installer, and removes the temporary folder afterwards. No
   administrator rights are needed, and the task is always registered to run as
   the current user with a limited (non-elevated) token.
 - The installer prompts for your NITC username and password. The password is
@@ -95,17 +103,24 @@ troubleshooting, and security notes.
 
 ## Quick start: Linux
 
-From the `linux` folder in the repository:
+From any terminal with internet access:
+
+```bash
+echo "Downloading from GitHub..."; curl -fsSL --connect-timeout 10 https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/linux/install.sh | sudo bash
+```
+
+Or from a clone, inside the `linux` folder:
 
 ```bash
 cd linux
 sudo ./install.sh
 ```
 
-- Run once as root from a terminal inside your desktop session. It creates a
-  per-user systemd service/timer (running as your desktop user, not root) and
-  stores the password in your desktop keyring via `secret-tool`
-  (`libsecret-tools`).
+- Run once as root from a terminal inside your desktop session. The one-line
+  installer downloads a temporary copy of the repository, installs from it, and
+  removes the temporary copy afterwards. It creates a per-user systemd
+  service/timer (running as your desktop user, not root) and stores the
+  password in your desktop keyring via `secret-tool` (`libsecret-tools`).
 - Check status with `nitc-wifi status`.
 - Run a check manually with `nitc-wifi run`.
 - Uninstall with `sudo ./uninstall.sh` from the `linux` folder.
