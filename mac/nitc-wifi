@@ -9,12 +9,14 @@ package NitcWifi;
 
 use strict;
 use warnings;
+use Digest::SHA ();
 use Fcntl qw(:flock);
 use File::Path ();
 use File::Temp ();
 use Getopt::Long ();
 use IPC::Open3 ();
 use JSON::PP ();
+use MIME::Base64 ();
 use POSIX ();
 use Time::HiRes ();
 
@@ -41,6 +43,7 @@ our @NITC_PORTALS = qw(172.20.28.1 10.255.255.1);
 
 our %CMD = (
     curl         => '/usr/bin/curl',
+    openssl      => '/usr/bin/openssl',
     security     => '/usr/bin/security',
     networksetup => '/usr/sbin/networksetup',
     ipconfig     => '/usr/sbin/ipconfig',
@@ -177,12 +180,14 @@ sub url_encode {
 }
 
 # %$policy: private => 1 also allows private, loopback and link-local IPv4;
-# hosts => [...] are extra exact hosts. nitc.ac.in is always allowed.
+# hosts => [...] are extra exact hosts. nitc.ac.in is
+# allowed too, unless only => 1 limits it to hosts.
 sub host_allowed {
     my ($host, $policy) = @_;
     return 0 unless defined $host && $host ne '';
     $host = lc $host;
     return 1 if grep { defined $_ && lc $_ eq $host } @{ $policy->{hosts} || [] };
+    return 0 if $policy->{only};
     return 1 if $host =~ /(?:^|\.)nitc\.ac\.in\z/;
     return 0 unless $policy->{private};
     my $octet = qr/(?:0|[1-9]\d{0,2})/;
@@ -206,31 +211,50 @@ sub new_session {
     return { dir => $dir, cookies => "$dir/cookies" };
 }
 
-# One request, no redirects followed. Everything goes to curl on standard
-# input so that credentials never show up in the process list.
+# Runs curl with its options on standard input, so that credentials never show
+# up in the process list. Returns (exit code, output).
+sub run_curl {
+    my ($timeout, @config) = @_;
+    push @config, 'silent', 'globoff', sprintf('max-time = %.2f', $timeout);
+    push @config, qq{interface = "$INTERFACE"} if $INTERFACE ne '';
+    # Talk to the portal directly; it is not reachable through a proxy.
+    local %ENV = %ENV;
+    delete @ENV{ grep { /_proxy$/i } keys %ENV };
+    return run_cmd(join("\n", @config) . "\n", 'curl', '-q', '--config', '-');
+}
+
+# The fingerprint of an HTTPS server's key, in curl's pinnedpubkey format.
+# Returns '' if this curl is too old to show certificates (before 7.88).
+sub certificate_pin {
+    my ($url, $timeout) = @_;
+    my $parsed = parse_url($url) or return '';
+    my (undef, $text) = run_curl($timeout, 'insecure', 'output = "/dev/null"', 'write-out = "%{certs}"', qq{url = "$parsed->{origin}/"});
+    my ($certificate) = $text =~ /(-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----)/s or return '';
+    my (undef, $key) = run_cmd("$certificate\n", 'openssl', 'x509', '-noout', '-pubkey');
+    return '' unless $key =~ /-----BEGIN PUBLIC KEY-----(.*?)-----END PUBLIC KEY-----/s;
+    return 'sha256//' . MIME::Base64::encode_base64(Digest::SHA::sha256(MIME::Base64::decode_base64($1)), '');
+}
+
+# One request, no redirects followed.
 sub http_request {
     my (%arg) = @_;
     my $parsed = parse_url($arg{url})
         or return { ok => 0, code => 0, body => '', error => 'Invalid URL.', url => $arg{url} };
     my @config = (
-        'silent', 'include', 'globoff', 'http1.1',
+        'include', 'http1.1',
         'user-agent = "Mozilla/5.0 NitcWifi/1.0"',
         'header = "Expect:"',
         'header = "Cache-Control: no-cache"',
         'max-filesize = 2097152',
-        sprintf('max-time = %.2f', $arg{timeout} || 5),
         qq{url = "$parsed->{url}"},
     );
-    push @config, qq{interface = "$INTERFACE"} if $INTERFACE ne '';
     push @config, 'insecure' if $arg{insecure};
+    push @config, qq{pinnedpubkey = "$arg{pin}"} if $arg{pin};
     push @config, qq{referer = "$arg{referer}"} if $arg{referer};
     push @config, map { qq{$_ = "$arg{session}{cookies}"} } qw(cookie cookie-jar) if $arg{session};
     push @config, qq{data-raw = "$arg{body}"} if defined $arg{body};
 
-    # Talk to the portal directly; it is not reachable through a proxy.
-    local %ENV = %ENV;
-    delete @ENV{ grep { /_proxy$/i } keys %ENV };
-    my ($code, $raw) = run_cmd(join("\n", @config) . "\n", 'curl', '-q', '--config', '-');
+    my ($code, $raw) = run_curl($arg{timeout} || 5, @config);
 
     my ($status, %headers);
     while ($raw =~ s{^HTTP/[\d.]+ (\d{3})[^\n]*\n(.*?)\r?\n\r?\n}{}s || $raw =~ s{^HTTP/[\d.]+ (\d{3})[^\n]*\n()\r?\n}{}s) {
@@ -245,14 +269,17 @@ sub http_request {
         my %reason = (
             6 => 'host name not found', 7 => 'could not connect',
             28 => 'timed out', 35 => 'TLS error', 45 => 'Wi-Fi not ready',
-            52 => 'empty reply', 56 => 'connection lost', 60 => 'TLS certificate not trusted',
+            52 => 'empty reply', 56 => 'connection lost', 90 => 'the certificate has changed',
         );
-        return { ok => 0, code => 0, body => '', url => $parsed->{url}, error => $reason{$code} || "curl error $code" };
+        return { ok => 0, code => 0, body => '', url => $parsed->{url}, changed => $code == 90 ? $parsed->{host} : undef, error => $reason{$code} || "curl error $code" };
     }
     return { ok => 1, code => $status, body => $raw, location => $headers{location}, url => $parsed->{url} };
 }
 
 # Follows redirects, but only between allowed hosts and before the deadline.
+# Campus portals use certificates that no authority signed. So the key seen at
+# the first sign-in is remembered (policy pins), and from then on a login
+# (secret => 1) goes to that host only over HTTPS and only to the same key.
 sub portal_request {
     my (%arg) = @_;
     my ($url, $body, $referer) = @arg{qw(url body referer)};
@@ -265,10 +292,15 @@ sub portal_request {
         my $timeout = $arg{deadline} - Time::HiRes::time();
         return $last || { ok => 0, code => 0, body => '', url => $url, error => 'Time budget exceeded.' } if $timeout < 0.25;
         $timeout = $arg{timeout} if $timeout > $arg{timeout};
-        # Campus portals often use self-signed certificates.
+        my $https = parse_url($url)->{scheme} eq 'https';
+        my $known = $arg{policy}{pins}{$host};
+        return { ok => 0, code => 0, body => '', url => $url, changed => $host, error => 'it no longer uses HTTPS' }
+            if $arg{secret} && $hop == 0 && $known && !$https;
+        my $pin = !$https ? '' : $known || ($arg{session}{pins}{$url =~ m{^(https://[^/]+)} ? $1 : ''} ||= certificate_pin($url, $timeout));
+        $arg{session}{login} = { host => $host, pin => $pin } if $arg{secret} && $hop == 0;
         my $response = http_request(
             url => $url, body => $body, referer => $referer, timeout => $timeout,
-            session => $arg{session}, insecure => 1,
+            session => $arg{session}, insecure => 1, pin => $pin,
         );
         return $response unless $response->{ok};
         $last = $response;
@@ -508,7 +540,15 @@ sub portal_login {
         unless host_allowed(url_host($start), $policy);
 
     my %common = (policy => $policy, timeout => 6, deadline => $overall - 8, session => new_session());
-    my ($url, $body, $page, $submitted, $message, %seen, %visited) = ($start);
+    my ($url, $body, $page, $submitted, $message, $changed, %seen, %visited) = ($start);
+    # Notes why a request failed.
+    my $failed = sub {
+        my ($response) = @_;
+        $changed = $response->{changed};
+        $message = $changed
+            ? "Password not sent: the portal at $changed is not the same as before ($response->{error})."
+            : "Portal request failed: $response->{error}";
+    };
 
     # Sends a filled form. Returns the response, or nothing if it cannot.
     my $send = sub {
@@ -521,10 +561,10 @@ sub portal_login {
         $submitted = 1 if $form->{password};
         my $target = $form->{action};
         $target .= ($target =~ /\?/ ? '&' : '?') . $fill if $form->{method} eq 'get';
-        my $response = portal_request(%common, url => $target, referer => $url,
+        my $response = portal_request(%common, url => $target, referer => $url, secret => $form->{password},
             $form->{method} eq 'get' ? () : (body => $fill));
         if (!$response->{ok}) {
-            $message = "Portal request failed: $response->{error}";
+            $failed->($response);
             return;
         }
         ($url, $body) = @$response{qw(url body)};
@@ -539,7 +579,7 @@ sub portal_login {
         if (!defined $body) {
             my $response = portal_request(%common, url => $url);
             if (!$response->{ok}) {
-                $message = "Portal request failed: $response->{error}" unless $submitted;
+                $failed->($response) unless $submitted;
                 last;
             }
             ($url, $body) = @$response{qw(url body)};
@@ -548,11 +588,11 @@ sub portal_login {
             last if $submitted;
             $submitted = 1;
             $page = $url;
-            my $response = portal_request(%common, url => parse_url($url)->{origin} . '/login.xml', referer => $url,
+            my $response = portal_request(%common, url => parse_url($url)->{origin} . '/login.xml', referer => $url, secret => 1,
                 body => 'mode=191&username=' . url_encode($username) . '&password=' . url_encode($password)
                     . '&a=' . int(Time::HiRes::time() * 1000) . '&producttype=0');
             if (!$response->{ok}) {
-                $message = "Portal request failed: $response->{error}";
+                $failed->($response);
                 last;
             }
             my ($reply) = $response->{body} =~ m{<message\b[^>]*>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</message\s*>}is;
@@ -582,19 +622,20 @@ sub portal_login {
     }
 
     # Pages that build their form in JavaScript: post what pfSense expects.
-    if (!$submitted && host_allowed(url_host($config->{PortalUrl}), $policy)) {
+    if (!$submitted && !$changed && host_allowed(url_host($config->{PortalUrl}), $policy)) {
         $submitted = 1;
         $page = $config->{PortalUrl};
         undef $message;
-        my $response = portal_request(%common, url => $page,
+        my $response = portal_request(%common, url => $page, secret => 1,
             body => 'auth_user=' . url_encode($username) . '&auth_pass=' . url_encode($password)
                 . '&redirurl=' . url_encode($config->{ProbeUrl}) . '&accept=Login');
-        if (!$response->{ok}) { $message = "Portal request failed: $response->{error}" }
+        if (!$response->{ok}) { $failed->($response) }
         elsif (is_login_failure($response->{body})) { $message = $rejection }
     }
 
+    return { success => 0, page => $page, message => $message, changed => $changed } if $changed;
     Time::HiRes::sleep($VERIFY_WAIT);
-    return { success => 1, message => 'Signed in.', page => $page }
+    return { success => 1, message => 'Signed in.', page => $page, login => $common{session}{login} }
         if probe($config)->{status} eq 'Online';
     return { success => 0, page => $page, message => $message || 'Submitted, but still offline.' };
 }
@@ -692,7 +733,13 @@ sub check {
     # portals known to be NITC's may see the password.
     my $verified = $current eq $ssid;
     my $network = $verified ? $ssid : 'Wi-Fi (macOS hides the network name)';
-    my $policy = { private => $verified, hosts => [ url_host($config->{PortalUrl}), @NITC_PORTALS, @{ $config->{TrustedHosts} || [] } ] };
+    # Once a portal's certificate is known, only that portal and ones the user
+    # chose count: any hotspot could imitate the others.
+    my $pins = $config->{Certificates} || {};
+    my @hosts = (keys %$pins, @{ $config->{TrustedHosts} || [] });
+    push @hosts, url_host($config->{PortalUrl}) if !%$pins || $config->{PortalUrl} ne $DEFAULTS{PortalUrl};
+    push @hosts, @NITC_PORTALS if !%$pins;
+    my $policy = { private => $verified, hosts => \@hosts, pins => $pins, only => !$verified && %$pins ? 1 : 0 };
     $state->{LastSsid} = $current;
     local $INTERFACE = $device if $INTERFACE eq '';
 
@@ -715,7 +762,7 @@ sub check {
         $state->{LastStatus} = 'Failed';
         if ($probe->{portal}) {
             my $host = url_host($probe->{portal}) || 'an unknown host';
-            my $text = "Login page at $host is not a known NITC portal; nothing was sent to it.";
+            my $text = "Login page at $host is not one this app trusts; nothing was sent to it.";
             $warn_once->('foreign-portal', 15, $text);
             return ($text, 0, $host);
         }
@@ -733,13 +780,24 @@ sub check {
     if (!$login->{success}) {
         $warn_once->('login-failed', 10, "Login failed: $login->{message}");
         $state->{LastStatus} = 'LoginFailed';
+        return ($login->{message}, 1, $login->{changed}) if $login->{changed};
         return ("login failed: $login->{message}", 1);
     }
     write_log('INFO', "Signed in to $network.");
+    if (my $used = $login->{login}) {
+        update_config(sub { $_[0]{Certificates}{ $used->{host} } = $used->{pin} }) if $used->{pin} && !$pins->{ $used->{host} };
+    }
     $state->{LearnedPortalUrl} = $login->{page} if $login->{page};
     delete @$state{qw(LastErrorKey LastErrorAt)};
     @$state{qw(LastStatus LastSignedInAt)} = ('Online', time);
     return ("signed in to $network.", 0);
+}
+
+sub update_config {
+    my ($change) = @_;
+    my $config = read_json("$DIR/config.json") || {};
+    $change->($config);
+    write_json("$DIR/config.json", $config);
 }
 
 sub load_config {
@@ -770,15 +828,17 @@ sub run_check {
 
 sub in_terminal { return -t STDOUT }
 
-# After a check in the Terminal, offers to trust a portal it did not know.
+# After a check in the Terminal, offers to trust a new or changed portal.
 sub offer_trust {
     my ($host) = @_;
     return 0 unless $host && in_terminal() && host_allowed($host, { private => 1 });
-    print "  The login page at $host is not one this app knows.\n";
+    print "  The login page at $host is new to this app, or has changed since last time.\n";
     return 0 unless ask("  Are you on NITC WiFi now, and should it get your NITC login? [y/N] ") =~ /^\s*y/i;
-    my $config = read_json("$DIR/config.json") || {};
-    push @{ $config->{TrustedHosts} }, $host;
-    write_json("$DIR/config.json", $config);
+    update_config(sub {
+        my ($config) = @_;
+        delete $config->{Certificates}{$host};
+        $config->{TrustedHosts} = [ $host, grep { $_ ne $host } @{ $config->{TrustedHosts} || [] } ];
+    });
     return 1;
 }
 

@@ -26,15 +26,17 @@ To update, paste the install command again. From a clone, run `./install-mac.sh`
 
 **How it works.** A per-user LaunchAgent checks the connection at login, when the network changes and every 30 seconds. If the portal is asking for a login, it signs in with the same logic as the Windows version, and also handles the "Campus Networking Centre" (FortiGate) login page. Requests are bound to the Wi-Fi adapter, so a VPN or Ethernet does not get in the way.
 
-**Your password** is stored in your macOS login Keychain. It is never written to a file, the log or a command line. As with a browser login, it goes to the portal over plain HTTP. Programs running as your user can read this Keychain item.
+**Your password** is stored in your macOS login Keychain. It is never written to a file, the log or a command line. As with a browser login, it is only as safe as the portal: some NITC portals use plain HTTP. Programs running as your user can read this Keychain item.
 
-**Hidden network names.** macOS 15.6 and later do not tell command-line tools which Wi-Fi network you are on. When the name is hidden, your login is sent only to known NITC portals (`172.20.28.1`, `10.255.255.1` and `nitc.ac.in`). If your hostel uses another address, run `~/.nitc-wifi/nitc-wifi run` while the login page is showing: it tells you the address and asks whether to trust it.
+**Portal certificate.** The campus portal uses a certificate that macOS cannot verify, which is why the macOS login window warns about it. The app remembers the portal's certificate the first time it signs in. After that it does not send your password to a portal with a different one, such as a fake hotspot. If the portal really changes, run `~/.nitc-wifi/nitc-wifi run` and confirm it. (This needs curl 7.88 or later, which current macOS versions include.)
+
+**Hidden network names.** macOS 15.6 and later do not tell command-line tools which Wi-Fi network you are on. When the name is hidden, your login is sent only to known NITC portals (`172.20.28.1`, `10.255.255.1` and `nitc.ac.in`), and after the first sign-in over HTTPS only to the portal it used. If your hostel uses another address, run `~/.nitc-wifi/nitc-wifi run` while the login page is showing: it tells you the address and asks whether to trust it.
 
 **If it does not work**
 
 - *The install command stops at "Downloading from GitHub...", or says the connection timed out:* there is no internet yet. Press Control+C, sign in to the portal in your browser and paste it again.
 - *It does not join the network:* join `MBH2_WiFi` once from the Wi-Fi menu and leave "Automatically join this network" on.
-- *It says "... is not a known NITC portal":* you are on another network, or your hostel's portal has a different address. For the second case, see "Hidden network names" above.
+- *It says "... is not one this app trusts":* you are on another network, or your hostel's portal has a different address. For the second case, see "Hidden network names" above.
 - *The macOS login window opens when you reconnect:* that is macOS noticing the portal. The app signs in on its own in the background, within about 30 seconds.
 - *`run` works but the background check does not:* look for an entry to allow in System Settings > Privacy & Security > Local Network.
 

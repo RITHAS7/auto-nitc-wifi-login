@@ -121,6 +121,62 @@ for my $name (qw(pfsense interstitial sophos fortigate fail)) {
 my $fallback = config_for('fallback', PortalUrl => "$base/fallback/index.php?zone=hostelzone");
 ok(NitcWifi::portal_login("$base/fallback/splash", $USER, $PASS, $fallback, $private)->{success}, 'fallback: pfSense POST');
 
+# --- HTTPS portal with a self-signed certificate ---------------------------
+
+# Forwards HTTPS to the mock portal. Returns (origin, pid).
+sub https_portal {
+    my ($name) = @_;
+    system('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', "/CN=$name",
+        '-keyout', "$home/$name.key", '-out', "$home/$name.crt", '-batch') == 0 or die 'openssl failed';
+    my $code = q{
+import http.client, http.server, ssl, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def go(self):
+        body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+        c = http.client.HTTPConnection('127.0.0.1', int(sys.argv[1]))
+        c.request(self.command, self.path, body, {'Content-Type': 'application/x-www-form-urlencoded'})
+        r = c.getresponse(); data = r.read()
+        self.send_response(r.status)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers(); self.wfile.write(data)
+    do_GET = do_POST = go
+    def log_message(self, *a): pass
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+t = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); t.load_cert_chain(sys.argv[2] + '.crt', sys.argv[2] + '.key')
+s.socket = t.wrap_socket(s.socket, server_side=True)
+print(s.server_address[1], flush=True); s.serve_forever()
+};
+    my $pid = open my $out, '-|', 'python3', '-c', $code, $port, "$home/$name" or die "python3: $!";
+    chomp(my $https_port = <$out>);
+    push @main::servers, [ $pid, $out ];
+    return "https://127.0.0.1:$https_port";
+}
+END { my $status = $?; kill 'TERM', $_->[0] for @main::servers; $? = $status }
+
+$NitcWifi::CMD{openssl} = '/usr/bin/openssl';
+my ($real, $evil) = (https_portal('real'), https_portal('evil'));
+my $real_pin = NitcWifi::certificate_pin("$real/x", 5);
+SKIP: {
+    skip 'this curl cannot show certificates', 1 if $real_pin eq '';
+    like($real_pin, qr{^sha256//.{43}=$}, 'https: certificate fingerprint');
+    my $config = config_for('fortigate', PortalUrl => "$base/fallback/index.php");
+    my $path = '/fortigate/fgtauth?0a0b1c2d';
+    my $pinned = { private => 1, pins => { '127.0.0.1' => $real_pin } };
+    reset_portal();
+    my $login = NitcWifi::portal_login("$real$path", $USER, $PASS, $config, $private);
+    ok($login->{success}, 'https: signs in although the certificate is self-signed');
+    is($login->{login}{pin}, $real_pin, 'https: reports the certificate to remember');
+    reset_portal();
+    ok(NitcWifi::portal_login("$real$path", $USER, $PASS, $config, $pinned)->{success}, 'https: remembered certificate');
+    for ([ $evil, 'another certificate' ], [ $base, 'plain HTTP' ]) {
+        reset_portal();
+        my $refused = NitcWifi::portal_login("$_->[0]$path", $USER, $PASS, $config, $pinned);
+        like($refused->{message}, qr/^Password not sent/, "https: refuses $_->[1]");
+        is($refused->{changed}, '127.0.0.1', "https: reports the change for $_->[1]");
+        is(NitcWifi::probe($config)->{status}, 'Captive', "https: nothing sent with $_->[1]");
+    }
+}
+
 is(NitcWifi::probe(config_for('online'))->{status}, 'Online', 'online: 204');
 is(NitcWifi::probe(config_for('x', ProbeUrl => 'http://127.0.0.1:1/', ProbeIpUrl => "$base/online/"))->{status}, 'Online', 'second probe URL is used');
 is(NitcWifi::probe(config_for('x', ProbeUrl => 'http://127.0.0.1:1/'))->{status}, 'Failed', 'unreachable');
@@ -217,7 +273,7 @@ SKIP: {
     my $config = NitcWifi::read_json("$NitcWifi::DIR/config.json");
     NitcWifi::write_json("$NitcWifi::DIR/config.json", { %$config, PortalUrl => 'http://localhost:1/' });
     unlink "$NitcWifi::DIR/state.json";
-    like($run->('<redacted>'), qr/^0 .*127\.0\.0\.1 is not a known NITC portal; nothing was sent/, 'run: hidden name, someone else\'s portal');
+    like($run->('<redacted>'), qr/^0 .*127\.0\.0\.1 is not one this app trusts; nothing was sent/, 'run: hidden name, someone else\'s portal');
     {
         local @NitcWifi::NITC_PORTALS = ('127.0.0.1');
         like($run->('<redacted>'), qr/^0 .*signed in/, 'run: hidden name, known NITC portal');
@@ -226,11 +282,37 @@ SKIP: {
     {
         local *NitcWifi::in_terminal = sub { 1 };
         @answers = ('');
-        like($run->('<redacted>'), qr/not a known NITC portal/, 'run: unknown portal, not trusted by default');
+        like($run->('<redacted>'), qr/not one this app trusts/, 'run: unknown portal, not trusted by default');
         @answers = ('y');
         like($run->('<redacted>'), qr/signed in/, 'run: unknown portal, trusted when the user says so');
         reset_portal();
         like($run->('<redacted>'), qr/signed in/, 'run: and stays trusted');
+        reset_portal();
+        NitcWifi::write_json("$NitcWifi::DIR/config.json", { %$config, PortalUrl => 'http://localhost:1/' });
+    }
+    if ($real_pin ne '') {
+        my ($probe, $calls) = (\&NitcWifi::probe, 0);
+        local *NitcWifi::probe = sub {
+            return { status => 'Captive', portal => "$real/fortigate/fgtauth?0a0b1c2d", reason => 'test' } if !$calls++;
+            return $probe->(config_for('fortigate'));
+        };
+        like($run->('MBH2_WiFi'), qr/signed in/, 'run: HTTPS portal');
+        is(NitcWifi::read_json("$NitcWifi::DIR/config.json")->{Certificates}{'127.0.0.1'}, $real_pin, 'run: certificate is remembered');
+        reset_portal();
+        $calls = 0;
+        like($run->('<redacted>'), qr/signed in/, 'run: HTTPS portal again, with a hidden name');
+        reset_portal();
+    }
+    {
+        # Certificate remembered: everything but that portal is off limits.
+        local @NitcWifi::NITC_PORTALS = ('127.0.0.1');
+        NitcWifi::update_config(sub { $_[0]{Certificates} = { '10.9.9.9' => 'sha256//x' } });
+        like($run->('<redacted>'), qr/not one this app trusts/, 'run: other known portals are refused once a certificate is remembered');
+        NitcWifi::update_config(sub { $_[0]{Certificates} = { '127.0.0.1' => 'sha256//x' } });
+        like($run->('<redacted>'), qr/^1 .*Password not sent/, 'run: portal that dropped HTTPS is refused');
+        local *NitcWifi::in_terminal = sub { 1 };
+        @answers = ('y');
+        like($run->('<redacted>'), qr/signed in/, 'run: changed portal, accepted by the user');
         reset_portal();
         NitcWifi::write_json("$NitcWifi::DIR/config.json", { %$config, PortalUrl => 'http://localhost:1/' });
     }
@@ -244,7 +326,7 @@ SKIP: {
     NitcWifi::save_credentials($USER, 'wrong');
     is($run->('MBH2_WiFi'), "1 NITC WiFi: login failed: Portal rejected the credentials.\n", 'run: wrong password');
     $run->('MBH2_WiFi');
-    is(scalar(() = slurp("$NitcWifi::DIR/nitc-wifi.log") =~ /Login failed/g), 1, 'run: repeated failure is logged once');
+    is(scalar(() = slurp("$NitcWifi::DIR/nitc-wifi.log") =~ /Login failed: Portal rejected/g), 1, 'run: repeated failure is logged once');
 
     @answers = ('y');
     ($code, $text) = program('install', '--portal-url', "$base/pfsense/");
