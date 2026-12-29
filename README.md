@@ -11,7 +11,7 @@ This is an unofficial project, not affiliated with NITC. Use it only with your o
 - Keeps checking (every 2 minutes by default) and signs in again when the portal session expires.
 - In **Full** mode the task can also actively switch the Wi-Fi adapter to `MBH2_WiFi` when it is visible.
 - Everything is per Windows user: config, credentials, task and Wi-Fi profile. Each user on the PC installs separately.
-- After installation, the app is self-contained in `%LOCALAPPDATA%\NitcWifi`; it does not need the repository or WSL.
+- After installation, the app is self-contained in `%LOCALAPPDATA%\NitcWifi`; it does not need the repository.
 
 ## How it works
 
@@ -39,7 +39,6 @@ This is an unofficial project, not affiliated with NITC. Use it only with your o
 - **Standard mode:** no administrator rights.
 - **Full mode:** administrator rights for the installer, plus Location services and "Let desktop apps access your location" enabled (Settings -> Privacy & security -> Location, or run `start ms-settings:privacy-location`). Windows requires this for listing visible Wi-Fi networks and for active switching.
 - Python 3 only for the mock portal used by the integration tests (not needed to run the app).
-- WSL is optional and only needed if you want to launch the installer or run the tests from WSL; the app itself always runs on Windows.
 
 ## Quick start
 
@@ -75,32 +74,6 @@ From the repository folder:
 - **Full mode (optional):** only needed if Windows does not switch to `MBH2_WiFi` on its own. Right-click `install.cmd` and choose **Run as administrator**. On Windows 11 you may need **Show more options** first. In an already elevated PowerShell/Command Prompt you can also run `.\install.cmd` or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-NitcWifi.ps1`.
 
 The `.cmd` wrappers pause at the end so you can read the output. Approve the UAC prompt with **your own account** (same user, elevated token), not a different administrator's credentials. If the elevated process belongs to a different account than the signed-in user, the installer stops before changing anything; see Troubleshooting.
-
-### Install from WSL2 (optional)
-
-WSL is only needed to launch the installer or run tests; the installed app runs entirely on Windows in `%LOCALAPPDATA%\NitcWifi`. Run these commands from the repository folder inside WSL.
-
-**Standard mode from WSL** (non-elevated, so `ActiveConnect` is false and the task runs with limited rights):
-
-```bash
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w ./Install-NitcWifi.ps1)"
-```
-
-If the WSL terminal itself was started elevated, this becomes a Full install. `-ExecutionPolicy Bypass` applies only to that PowerShell process; you do not need to change the machine policy.
-
-**Full mode from WSL** (a UAC prompt appears on Windows): the most reliable route is to copy the repository to a local Windows folder first, then launch its `install.cmd` elevated:
-
-```bash
-mkdir -p /mnt/c/Temp/auto-nitc-wifi-login
-cp -r . /mnt/c/Temp/auto-nitc-wifi-login/
-powershell.exe -NoProfile -Command 'Start-Process -FilePath "cmd.exe" -Verb RunAs -ArgumentList "/c","C:\Temp\auto-nitc-wifi-login\install.cmd"'
-```
-
-Alternatively open the repository folder in Explorer and right-click `install.cmd` -> **Run as administrator**:
-
-```bash
-explorer.exe .
-```
 
 ### What the installer prompts for and stores
 
@@ -196,40 +169,28 @@ Standalone checks of `NitcWifi.Core.psm1` (host allowlist, form parsing/filling,
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1
 ```
 
-From WSL:
-
-```bash
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w ./tests/Run-Tests.ps1)"
-```
-
 ### Integration tests
 
 These talk to a local mock portal and need Python 3.
 
-1. Start the mock from WSL (it stays in the foreground; listen on `127.0.0.1:18080` by default, stdlib only):
+1. Start the mock (it stays in the foreground; listen on `127.0.0.1:18080` by default, stdlib only):
 
-   ```bash
-   python3 tests/mock_portal.py
+   ```powershell
+   python tests/mock_portal.py
    ```
 
-   Use `python3 tests/mock_portal.py --port 18081` if 18080 is taken.
+   Use `python tests/mock_portal.py --port 18081` if 18080 is taken.
 2. In another terminal, run the integration tests with Windows PowerShell 5.1 (default `-MockBaseUrl` is `http://127.0.0.1:18080`):
 
    ```powershell
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Integration.ps1
    ```
 
-   From WSL:
-
-   ```bash
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w ./tests/Run-Integration.ps1)"
-   ```
-
-   Pass `-MockBaseUrl http://127.0.0.1:<port>` if you changed the port. WSL2 forwards localhost, so Windows can reach the mock running in WSL.
+   Pass `-MockBaseUrl http://127.0.0.1:<port>` if you changed the port.
 
 The mock resets its state before every scenario via `/reset`. It simulates ordinary and pfSense forms, session cookies, JavaScript redirects, a terms interstitial, Sophos, the pfSense fallback path, rejection, an online network, a pfSense-style connected page with a logout form, and a GET login form that checks the redirect `Referer`. Its login is fake test data (`nitcuser` / `S3cret!& pass`).
 
-At the time of writing, the unit suite reports 266 assertions passing on Windows PowerShell 5.1 and the integration suite reports 130 assertions passing against the mock portal (0 failures each). The DPAPI and task-XML unit checks are Windows-only; on Linux PowerShell those test cases fail because the underlying Windows APIs are unavailable.
+At the time of writing, the unit suite reports 266 assertions passing on Windows PowerShell 5.1 and the integration suite reports 130 assertions passing against the mock portal (0 failures each). The DPAPI and task-XML unit checks require Windows.
 
 ## Troubleshooting
 
@@ -277,11 +238,11 @@ At the time of writing, the unit suite reports 266 assertions passing on Windows
 - This is fine. Off campus the task sees another network or no internet and exits 0. It logs "Waiting for MBH2_WiFi (current: ...)" once when the state changes, then stays quiet. On return to campus, the next connect trigger or 2-minute poll handles the login.
 - The task never disconnects other networks; only Full mode issues a connect command for `MBH2_WiFi`, and only when that SSID is visible.
 
-### WSL and ExecutionPolicy notes
+### ExecutionPolicy notes
 
-- WSL is used only for development, launching the installer, and running the mock portal/tests. Runtime code must run in Windows PowerShell 5.1 on Windows; do not run the installer with Linux `pwsh`.
+- Runtime code must run in Windows PowerShell 5.1 on Windows.
 - If PowerShell blocks scripts, pass `-ExecutionPolicy Bypass` for that invocation only (as shown above). The `.cmd` wrappers and the scheduled task already do this; no machine-wide policy change is needed.
-- `\\wsl.localhost\...` paths work for normal installs, but elevated processes and `netsh` are more reliable with a local Windows path. If anything looks for a file and cannot find it, copy the repo to e.g. `C:\Temp\auto-nitc-wifi-login` and run from there. Once installed, the app does not use the repo or WSL path at all.
+- Keep the repository in a normal local Windows folder (for example `C:\Temp\auto-nitc-wifi-login`) when installing. Once installed, the app does not use the repository folder at all.
 
 ## Security and disclaimer
 
