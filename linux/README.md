@@ -57,12 +57,13 @@ The installer runs as root only for the installation steps and sets everything
 up for the desktop user who invoked `sudo` (`SUDO_USER`). The timer and the
 background checks always run as that desktop user. It:
 
-- creates an open Wi-Fi auto-connect profile for the configured SSID;
+- creates an open Wi-Fi auto-connect profile for the configured SSID (named
+  after the SSID, `MBH2_WiFi` by default);
 - stores the NITC password in the user's desktop keyring through `secret-tool`
   (libsecret);
 - installs an app copy and launcher;
 - installs a systemd **user** service and timer (`nitc-wifi.service`,
-  `nitc-wifi.timer`) that run as the desktop user every 2 minutes, at login,
+  `nitc-wifi.timer`) that run as the desktop user every 30 seconds, at login,
   and after the timer is started;
 - reads the password from the login keyring when it needs to sign in.
 
@@ -81,7 +82,7 @@ Only hook files carrying the app's managed marker are removed.
 
 ```text
 sudo ./install.sh [--user USER] [--ssid SSID] [--profile-name NAME]
-                  [--portal-url URL] [--poll-minutes N] [--iface IFACE]
+                  [--portal-url URL] [--poll-seconds N] [--iface IFACE]
                   [--username USERNAME] [--password-stdin]
                   [--non-interactive] [--keep-credentials] [--skip-start]
 ```
@@ -95,14 +96,16 @@ sudo ./install.sh [--user USER] [--ssid SSID] [--profile-name NAME]
   pressing Enter keeps them. `--keep-credentials` selects this without a prompt.
   Existing state and logs under `~/.local/state/nitc-wifi/` are preserved.
 - When using the one-line installer, pass options after `bash -s --`, for
-  example `curl -fsSL https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/linux/install.sh | sudo bash -s -- --poll-minutes 5`.
+  example `curl -fsSL https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/linux/install.sh | sudo bash -s -- --poll-seconds 60`.
 - `--password-stdin` reads the password from standard input on one line, which
   is useful for non-interactive installs from a clone. The password is never
   passed as a command-line argument. It cannot be combined with the one-line
   installer because the script itself arrives on standard input.
 - `--portal-url` must use an allowed NITC/private host (`nitc.ac.in`,
   `*.nitc.ac.in`, private IPv4 ranges, loopback, link-local).
-- `--poll-minutes` defaults to 2 (allowed range 1-1440).
+- `--poll-seconds` defaults to 30 (allowed range 10-86400). Older
+  `PollMinutes: 2` configs are migrated to 30 seconds; other saved minute
+  values are converted to seconds.
 - Run the installer from a terminal inside the user's desktop session so the
   login keyring is unlocked and `secret-tool` can save the password.
 - Re-run `sudo ./install.sh` to change credentials or settings.
@@ -121,8 +124,12 @@ sudo ./install.sh [--user USER] [--ssid SSID] [--profile-name NAME]
 | Backend profiles | managed by the detected backend (`nmcli`, `wpa_supplicant.conf` block, or `/var/lib/iwd/<ssid>.open`) |
 
 `config.json` contains only non-secret settings (`Version`, `Ssid`,
-`ProfileName`, `PortalUrl`, `ProbeUrl`, `ProbeIpUrl`, `PollMinutes`,
-`Username`, `TargetUser`, `Interface`, `Backend`, `StateDir`, `InstalledAt`).
+`ProfileName`, `ProfileManagedByApp`, `PortalUrl`, `ProbeUrl`, `ProbeIpUrl`,
+`PollSeconds`, `Username`, `TargetUser`, `Interface`, `Backend`, `StateDir`,
+`InstalledAt`). Rerunning migrates the old default profile name
+(`NitcWifi-MBH2_WiFi`) to `MBH2_WiFi` and removes the old app-created
+NetworkManager profile. If an existing `MBH2_WiFi` profile was not created by
+this app, it is reused and left in place on uninstall.
 
 The installer never writes the password to config, state, logs or the command
 line. It stores the password in libsecret under service `nitc-wifi` and
@@ -131,7 +138,7 @@ strip newlines.
 
 ## Behavior
 
-- Runs once when the timer starts, at login, and every 2 minutes.
+- Runs once when the timer starts, at login, and every 30 seconds by default.
 - If not connected to the target SSID: logs a transition to the waiting state
   and exits without changing Wi-Fi networks.
 - On the target SSID: probes connectivity; if online, records state and exits.
@@ -172,9 +179,10 @@ sudo ./uninstall.sh
 ```
 
 You can also pass `--user USER` if `SUDO_USER` is not available. The uninstaller
-removes the managed Wi-Fi profile (only the exact configured profile name; for
-`wpa_supplicant` it removes only the marked managed block; for `iwd` only a
-profile carrying the managed marker), disables and removes the user service and
+removes the managed Wi-Fi profile when the app created it (only the exact
+configured profile name; for `wpa_supplicant` it removes only the marked managed
+block; for `iwd` only a profile carrying the managed marker; a pre-existing
+profile the app only reused is left untouched), disables and removes the user service and
 timer, removes stored credentials, removes the config, app files, and
 state/log directory, and cleans up any legacy system-wide artifacts left by an
 earlier installation. It refuses to remove unrelated profiles or files without

@@ -27,10 +27,13 @@ from .backends import (
 )
 from .config import (
     ConfigError,
-    DEFAULT_POLL_MINUTES,
+    DEFAULT_POLL_SECONDS,
     DEFAULT_PORTAL_URL,
     DEFAULT_PROFILE_NAME,
     DEFAULT_SSID,
+    LEGACY_DEFAULT_PROFILE_NAME,
+    MAX_POLL_SECONDS,
+    MIN_POLL_SECONDS,
     load_config,
     validate_portal_url,
     write_config,
@@ -156,7 +159,7 @@ class InstallOptions:
     user: Optional[str] = None
     ssid: Optional[str] = None
     portal_url: Optional[str] = None
-    poll_minutes: Optional[int] = None
+    poll_seconds: Optional[int] = None
     iface: Optional[str] = None
     profile_name: Optional[str] = None
     username: Optional[str] = None
@@ -175,7 +178,7 @@ def _templates_dir(paths: InstallPaths) -> Path:
     return paths.source_root
 
 
-def render_units(paths: InstallPaths, poll_minutes: int) -> tuple[str, str]:
+def render_units(paths: InstallPaths, poll_seconds: int) -> tuple[str, str]:
     templates = _templates_dir(paths)
     service = (templates / "systemd" / "nitc-wifi.user.service.in").read_text(encoding="utf-8")
     timer = (templates / "systemd" / "nitc-wifi.timer.in").read_text(encoding="utf-8")
@@ -184,14 +187,14 @@ def render_units(paths: InstallPaths, poll_minutes: int) -> tuple[str, str]:
         .replace("@BIN_PATH@", str(paths.bin_path))
     )
     timer = (
-        timer.replace("@POLL_MINUTES@", str(poll_minutes))
+        timer.replace("@POLL_SECONDS@", str(poll_seconds))
         .replace("@TIMER_TRIGGER@", "OnStartupSec=15s")
     )
     return service, timer
 
 
-def write_units(paths: InstallPaths, poll_minutes: int) -> list[Path]:
-    service, timer = render_units(paths, poll_minutes)
+def write_units(paths: InstallPaths, poll_seconds: int) -> list[Path]:
+    service, timer = render_units(paths, poll_seconds)
     target_dir = paths.systemd_user_dir
     target_dir.mkdir(parents=True, exist_ok=True)
     service_path = target_dir / "nitc-wifi.service"
@@ -693,7 +696,7 @@ def _print_install_summary(
     out(f"  Configured SSID   : {config['Ssid']}")
     out(f"  Wi-Fi profile     : {config['ProfileName']} ({backend_name})")
     out(f"  Portal URL        : {config['PortalUrl']}")
-    out(f"  Poll interval     : {config['PollMinutes']} minute(s)")
+    out(f"  Poll interval     : {config['PollSeconds']} second(s)")
     if target_user:
         out(f"  Target user       : {target_user}")
     out(f"  Config file       : {paths.config_path}")
@@ -706,7 +709,7 @@ def _print_install_summary(
     out("  Uninstall  : sudo ./uninstall.sh")
     out("")
     out("Notes:")
-    out("  - The timer checks every " + str(config["PollMinutes"]) + " minute(s) and at login.")
+    out("  - The timer checks every " + str(config["PollSeconds"]) + " second(s) and at login.")
     out("  - The background check runs as your user and relies on the saved Wi-Fi")
     out("    profile to connect automatically.")
     out("  - Re-run sudo ./install.sh to change credentials or settings.")
@@ -746,11 +749,15 @@ def perform_install(
         ssid = (opts.ssid if opts.ssid is not None else (existing or {}).get("Ssid") or DEFAULT_SSID).strip()
         if not ssid:
             raise InstallError("SSID must not be empty.")
-        profile_name = (
-            opts.profile_name
-            if opts.profile_name is not None
-            else (existing or {}).get("ProfileName") or DEFAULT_PROFILE_NAME
-        ).strip()
+        old_profile_name = ((existing or {}).get("ProfileName") or "").strip()
+        old_profile_managed = bool((existing or {}).get("ProfileManagedByApp", True))
+        legacy_profile_names = {LEGACY_DEFAULT_PROFILE_NAME, f"NitcWifi-{ssid}"}
+        if opts.profile_name is not None:
+            profile_name = opts.profile_name.strip()
+        elif old_profile_name and old_profile_name in legacy_profile_names:
+            profile_name = ssid
+        else:
+            profile_name = old_profile_name or DEFAULT_PROFILE_NAME
         if not profile_name:
             profile_name = ssid
         portal_url = (
@@ -762,15 +769,19 @@ def perform_install(
             raise InstallError(
                 "Portal URL is missing/invalid or its host is not an allowed NITC/private host."
             )
-        poll_minutes = opts.poll_minutes
-        if poll_minutes is None:
-            poll_minutes = int((existing or {}).get("PollMinutes") or DEFAULT_POLL_MINUTES)
+        poll_seconds = opts.poll_seconds
+        if poll_seconds is None:
+            poll_seconds = int((existing or {}).get("PollSeconds") or DEFAULT_POLL_SECONDS)
         try:
-            poll_minutes = int(poll_minutes)
+            poll_seconds = int(poll_seconds)
         except (TypeError, ValueError) as exc:
-            raise InstallError("Poll minutes must be an integer between 1 and 1440.") from exc
-        if poll_minutes < 1 or poll_minutes > 1440:
-            raise InstallError("Poll minutes must be between 1 and 1440.")
+            raise InstallError(
+                f"Poll seconds must be an integer between {MIN_POLL_SECONDS} and {MAX_POLL_SECONDS}."
+            ) from exc
+        if poll_seconds < MIN_POLL_SECONDS or poll_seconds > MAX_POLL_SECONDS:
+            raise InstallError(
+                f"Poll seconds must be between {MIN_POLL_SECONDS} and {MAX_POLL_SECONDS}."
+            )
         iface = (opts.iface if opts.iface is not None else (existing or {}).get("Interface") or "").strip()
         old_target_user = (existing or {}).get("TargetUser") or ""
         old_username = (existing or {}).get("Username") or ""
@@ -801,10 +812,42 @@ def perform_install(
             stdin_reader=stdin_reader,
         )
 
+        profile_existed = False
+        if backend_name == "nmcli" and hasattr(backend, "profile_exists"):
+            try:
+                profile_existed = bool(backend.profile_exists(profile_name))
+            except Exception:
+                profile_existed = False
+        if backend_name == "nmcli":
+            if existing and profile_name == old_profile_name:
+                profile_managed = old_profile_managed
+            else:
+                profile_managed = not profile_existed
+        else:
+            profile_managed = True
+
         try:
             backend.create_profile(ssid, profile_name, iface or None)
         except Exception as exc:
             raise InstallError(f"Could not create the Wi-Fi profile: {redact_text(exc)}") from exc
+
+        migrate_old_profile = (
+            backend_name == "nmcli"
+            and opts.profile_name is None
+            and bool(old_profile_name)
+            and old_profile_name != profile_name
+            and old_profile_name in legacy_profile_names
+            and old_profile_managed
+        )
+        if migrate_old_profile:
+            try:
+                if backend.delete_profile(ssid, old_profile_name):
+                    out(f"Removed legacy Wi-Fi profile '{old_profile_name}'.")
+            except Exception as exc:
+                out(
+                    f"Warning: could not remove legacy Wi-Fi profile '{old_profile_name}': "
+                    f"{redact_text(exc)}"
+                )
 
         need_store = not (
             keep
@@ -849,10 +892,11 @@ def perform_install(
             "Version": 1,
             "Ssid": ssid,
             "ProfileName": profile_name,
+            "ProfileManagedByApp": profile_managed,
             "PortalUrl": portal_url,
             "ProbeUrl": (existing or {}).get("ProbeUrl") or DEFAULT_PROBE_URL,
             "ProbeIpUrl": (existing or {}).get("ProbeIpUrl") or DEFAULT_PROBE_IP_URL,
-            "PollMinutes": poll_minutes,
+            "PollSeconds": poll_seconds,
             "Username": username,
             "TargetUser": target_user,
             "Interface": iface,
@@ -860,7 +904,7 @@ def perform_install(
             "StateDir": state_dir,
             "InstalledAt": (existing or {}).get("InstalledAt") or now_utc_iso(),
         }
-        write_units(paths, poll_minutes)
+        write_units(paths, poll_seconds)
         write_config(paths.config_path, config)
         enable_units(
             paths,
@@ -945,26 +989,32 @@ def perform_uninstall(
     errors: list[str] = []
     profile_removed = False
     backend_failure = ""
-    try:
-        if backend is None:
-            backend = _backend_for_uninstall(paths, config, runner=command_runner)
-        if hasattr(backend, "available") and not backend.available():
-            raise BackendError(NO_BACKEND_MESSAGE)
-        profile_removed = bool(
-            backend.delete_profile(config["Ssid"], config["ProfileName"])
-        )
-    except Exception as exc:
-        backend_failure = redact_text(exc) or "Wi-Fi backend unavailable"
-    if backend_failure:
+    profile_managed = bool(config.get("ProfileManagedByApp", True))
+    if not profile_managed:
         out(
-            f"Warning: could not remove Wi-Fi profile '{config['ProfileName']}': "
-            f"{backend_failure}"
+            f"Wi-Fi profile '{config['ProfileName']}' was not created by this app; left unchanged."
         )
-        errors.append("the Wi-Fi profile could not be removed")
-    elif profile_removed:
-        out(f"Removed Wi-Fi profile '{config['ProfileName']}' for '{config['Ssid']}'.")
     else:
-        out(f"Wi-Fi profile '{config['ProfileName']}' was not present; nothing to delete.")
+        try:
+            if backend is None:
+                backend = _backend_for_uninstall(paths, config, runner=command_runner)
+            if hasattr(backend, "available") and not backend.available():
+                raise BackendError(NO_BACKEND_MESSAGE)
+            profile_removed = bool(
+                backend.delete_profile(config["Ssid"], config["ProfileName"])
+            )
+        except Exception as exc:
+            backend_failure = redact_text(exc) or "Wi-Fi backend unavailable"
+        if backend_failure:
+            out(
+                f"Warning: could not remove Wi-Fi profile '{config['ProfileName']}': "
+                f"{backend_failure}"
+            )
+            errors.append("the Wi-Fi profile could not be removed")
+        elif profile_removed:
+            out(f"Removed Wi-Fi profile '{config['ProfileName']}' for '{config['Ssid']}'.")
+        else:
+            out(f"Wi-Fi profile '{config['ProfileName']}' was not present; nothing to delete.")
 
     disable_user_units(paths, target_user, command_runner)
     cleanup_legacy_install(

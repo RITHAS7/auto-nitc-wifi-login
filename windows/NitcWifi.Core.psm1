@@ -1334,10 +1334,16 @@ function New-NitcWifiTaskXml {
     [CmdletBinding()]
     param(
         [string]$InstallDir,
-        [int]$PollMinutes,
+        [int]$PollSeconds,
         [string]$UserId = $null,
         [string]$Ssid = 'MBH2_WiFi'
     )
+    if ($PollSeconds -lt 10 -or $PollSeconds -gt 86400) {
+        throw 'PollSeconds must be between 10 and 86400.'
+    }
+    if (($PollSeconds -lt 60) -and ((60 % $PollSeconds) -ne 0)) {
+        throw 'PollSeconds below 60 must divide 60 (10, 12, 15, 20, or 30).'
+    }
     if ([string]::IsNullOrWhiteSpace($UserId)) {
         try {
             $UserId = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -1351,8 +1357,36 @@ function New-NitcWifiTaskXml {
     $vbsPath = $installDirText.TrimEnd('\') + '\run-hidden.vbs'
     $argsText = '"' + $vbsPath + '"'
     $argsXml = ConvertTo-NitcXmlText $argsText
-    $startBoundary = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
-    $interval = 'PT' + [string]$PollMinutes + 'M'
+    $now = [DateTime]::UtcNow
+    $triggerCount = 1
+    $triggerSpacingSeconds = 0
+    if ($PollSeconds -lt 60) {
+        $triggerCount = 60 / $PollSeconds
+        $triggerSpacingSeconds = $PollSeconds
+    }
+    $timeTriggersXml = New-Object System.Collections.Generic.List[string]
+    for ($triggerIndex = 0; $triggerIndex -lt $triggerCount; $triggerIndex++) {
+        $startBoundary = $now.AddSeconds($triggerIndex * $triggerSpacingSeconds).ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        if ($PollSeconds -lt 60) {
+            $interval = 'PT1M'
+        } elseif (($PollSeconds % 60) -eq 0) {
+            $interval = 'PT' + [string]($PollSeconds / 60) + 'M'
+        } else {
+            $interval = 'PT' + [string]$PollSeconds + 'S'
+        }
+        $timeTriggerText = @"
+    <TimeTrigger>
+      <Repetition>
+        <Interval>$interval</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>$startBoundary</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+"@
+        [void]$timeTriggersXml.Add($timeTriggerText)
+    }
+    $timeTriggersJoined = ($timeTriggersXml -join "`n")
     $subscription = '<QueryList><Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"><Select Path="Microsoft-Windows-NetworkProfile/Operational">*[System[EventID=10000]]</Select></Query></QueryList>'
     $subscriptionXml = ConvertTo-NitcXmlText $subscription
     $descriptionText = 'NITC WiFi auto login for ' + [string]$Ssid + ' captive portal.'
@@ -1379,14 +1413,7 @@ function New-NitcWifiTaskXml {
       <Subscription>$subscriptionXml</Subscription>
       <Delay>PT5S</Delay>
     </EventTrigger>
-    <TimeTrigger>
-      <Repetition>
-        <Interval>$interval</Interval>
-        <StopAtDurationEnd>false</StopAtDurationEnd>
-      </Repetition>
-      <StartBoundary>$startBoundary</StartBoundary>
-      <Enabled>true</Enabled>
-    </TimeTrigger>
+$timeTriggersJoined
   </Triggers>
   <Principals>
     <Principal id="Author">

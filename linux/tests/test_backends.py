@@ -121,6 +121,17 @@ class NetworkManagerBackendTests(unittest.TestCase):
         with mock.patch.object(backend, "get_interface", return_value=None):
             self.assertIsNone(backend.current_ssid())
 
+    def test_profile_exists_checks_connection_names(self):
+        backend = backends.NetworkManagerBackend("wlan0")
+        rec = _Recorder(
+            lambda argv, timeout: ok("Other\nMy\\:Profile\n")
+            if argv[-2:] == ["connection", "show"]
+            else ok()
+        )
+        with mock.patch.object(backends, "_run", side_effect=rec):
+            self.assertTrue(backend.profile_exists("My:Profile"))
+            self.assertFalse(backend.profile_exists("Missing"))
+
     def test_create_profile_existing_modifies(self):
         backend = backends.NetworkManagerBackend("wlan0")
 

@@ -25,7 +25,7 @@ from nitc_wifi.config import get_runtime_paths  # noqa: E402
 from nitc_wifi.credentials import CredentialError  # noqa: E402
 
 TARGET = "MBH2_WiFi"
-PROFILE = "NitcWifi-MBH2_WiFi"
+PROFILE = "MBH2_WiFi"
 IFACE = "wlan0"
 PORTAL_URL = "http://172.20.28.1:8002/index.php?zone=hostelzone"
 PROBE_URL = "http://connectivitycheck.gstatic.com/generate_204"
@@ -75,7 +75,7 @@ class RunnerTestBase(unittest.TestCase):
             "PortalUrl": PORTAL_URL,
             "ProbeUrl": PROBE_URL,
             "ProbeIpUrl": PROBE_IP_URL,
-            "PollMinutes": 2,
+            "PollSeconds": 30,
             "Username": "student",
             "StateDir": "",
         }

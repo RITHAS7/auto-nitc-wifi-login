@@ -8,7 +8,7 @@
 #   curl -fsSL --connect-timeout 10 https://raw.githubusercontent.com/RITHAS7/auto-nitc-wifi-login/main/linux/install.sh | sudo bash
 #
 # Options are passed on to "nitc_wifi install", for example:
-#   curl -fsSL <url> | sudo bash -s -- --poll-minutes 5
+#   curl -fsSL <url> | sudo bash -s -- --poll-seconds 60
 set -eu
 
 if [ "$(id -u)" -ne 0 ]; then

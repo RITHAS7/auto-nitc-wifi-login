@@ -46,7 +46,7 @@ class CliTests(unittest.TestCase):
             "PortalUrl": DEFAULT_PORTAL_URL,
             "ProbeUrl": "http://connectivitycheck.gstatic.com/generate_204",
             "ProbeIpUrl": "http://1.1.1.1/",
-            "PollMinutes": 5,
+            "PollSeconds": 45,
             "Username": "alice",
             "TargetUser": "bob",
             "Interface": "wlan0",
@@ -83,7 +83,7 @@ class CliTests(unittest.TestCase):
             "ssid",
             "profile_name",
             "portal_url",
-            "poll_minutes",
+            "poll_seconds",
             "iface",
             "username",
         ):
@@ -108,8 +108,8 @@ class CliTests(unittest.TestCase):
                 "MyProfile",
                 "--portal-url",
                 "http://172.20.28.1:8002/login",
-                "--poll-minutes",
-                "9",
+                "--poll-seconds",
+                "90",
                 "--iface",
                 "wlan0",
                 "--username",
@@ -124,7 +124,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(args.ssid, "MyWiFi")
         self.assertEqual(args.profile_name, "MyProfile")
         self.assertEqual(args.portal_url, "http://172.20.28.1:8002/login")
-        self.assertEqual(args.poll_minutes, 9)
+        self.assertEqual(args.poll_seconds, 90)
         self.assertEqual(args.iface, "wlan0")
         self.assertEqual(args.username, "alice")
         self.assertTrue(args.password_stdin)
@@ -158,7 +158,7 @@ class CliTests(unittest.TestCase):
 
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as ctx:
-                parser.parse_args(["install", "--poll-minutes", "many"])
+                parser.parse_args(["install", "--poll-seconds", "many"])
         self.assertNotEqual(ctx.exception.code, 0)
 
         with contextlib.redirect_stdout(io.StringIO()) as stdout:
@@ -212,7 +212,7 @@ class CliTests(unittest.TestCase):
             payload["ProbeUrl"], "http://connectivitycheck.gstatic.com/generate_204"
         )
         self.assertEqual(payload["ProbeIpUrl"], "http://1.1.1.1/")
-        self.assertEqual(payload["PollMinutes"], 5)
+        self.assertEqual(payload["PollSeconds"], 45)
         self.assertEqual(payload["Username"], "alice")
         self.assertEqual(payload["TargetUser"], "bob")
         self.assertEqual(payload["StateDir"], str(self.state_dir))
@@ -261,7 +261,7 @@ class CliTests(unittest.TestCase):
             "Wi-Fi profile     : CampusProfile (nmcli)",
             "Interface         : wlan0",
             f"Portal URL        : {DEFAULT_PORTAL_URL}",
-            "Poll interval     : 5 minute(s)",
+            "Poll interval     : 45 second(s)",
             "NITC username     : alice",
             "Target user       : bob",
             f"Config file       : {self.config_file}",
@@ -360,8 +360,8 @@ class CliTests(unittest.TestCase):
                 "MyProfile",
                 "--portal-url",
                 "http://10.0.0.5:8002/login",
-                "--poll-minutes",
-                "9",
+                "--poll-seconds",
+                "90",
                 "--iface",
                 "wlan0",
                 "--username",
@@ -383,7 +383,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(opts.ssid, "MyWiFi")
         self.assertEqual(opts.profile_name, "MyProfile")
         self.assertEqual(opts.portal_url, "http://10.0.0.5:8002/login")
-        self.assertEqual(opts.poll_minutes, 9)
+        self.assertEqual(opts.poll_seconds, 90)
         self.assertEqual(opts.iface, "wlan0")
         self.assertEqual(opts.username, "alice")
         self.assertTrue(opts.password_stdin)

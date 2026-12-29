@@ -26,7 +26,7 @@ Invoke-TestCase 'New-NitcWifiProfileXml' {
     $specialName = $specialXml.SelectSingleNode("//*[local-name()='SSIDConfig']/*[local-name()='SSID']/*[local-name()='name']")
     Assert-Equal $specialSsid (Get-NodeText $specialName) 'special characters in SSID escaped and parsed'
 
-    $customAlias = 'NitcWifi-MBH2_WiFi'
+    $customAlias = 'CampusProfile'
     $customText = New-NitcWifiProfileXml -Ssid $ssid -ProfileName $customAlias
     $customXml = [xml]$customText
     Assert-Equal $customAlias (Get-NodeText (Get-FirstNode $customXml 'name')) 'custom profile name used'
@@ -40,7 +40,7 @@ Invoke-TestCase 'New-NitcWifiProfileXml' {
 Invoke-TestCase 'New-NitcWifiTaskXml' {
     $sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
     $installDir = 'C:\Users\Test & User\AppData\Local\NitcWifi'
-    $text = New-NitcWifiTaskXml -InstallDir $installDir -PollMinutes 5 -UserId $sid
+    $text = New-NitcWifiTaskXml -InstallDir $installDir -PollSeconds 300 -UserId $sid
     Assert-True ($text -is [string]) 'task xml returns string'
     $task = [xml]$text
     Assert-Equal 'Task' $task.DocumentElement.LocalName 'task root element'
@@ -54,7 +54,7 @@ Invoke-TestCase 'New-NitcWifiTaskXml' {
         Assert-Match '(?i)Wi-?Fi' $desc.InnerText 'Description mentions WiFi'
         Assert-Match '(?i)auto' $desc.InnerText 'Description mentions auto login'
     }
-    $taskCustom = [xml](New-NitcWifiTaskXml -InstallDir $installDir -PollMinutes 2 -UserId $sid -Ssid 'CampusNet')
+    $taskCustom = [xml](New-NitcWifiTaskXml -InstallDir $installDir -PollSeconds 30 -UserId $sid -Ssid 'CampusNet')
     $descCustom = Get-FirstNode $taskCustom 'Description'
     Assert-NotNull $descCustom 'custom Description present'
     if ($null -ne $descCustom) {
@@ -178,15 +178,20 @@ Invoke-TestCase 'New-NitcWifiTaskXml' {
         Assert-Equal $installDir (Get-NodeText (Get-ChildNode $exec 'WorkingDirectory')) 'action working directory escaped'
     }
 
-    # Default UserId and limited runlevel with poll minutes 2
-    $text2 = New-NitcWifiTaskXml -InstallDir 'C:\NitcWifi' -PollMinutes 2
+    # Default UserId and limited runlevel with the 30-second default
+    $text2 = New-NitcWifiTaskXml -InstallDir 'C:\NitcWifi' -PollSeconds 30
     $task2 = [xml]$text2
     Assert-Equal 'LeastPrivilege' (Get-NodeText (Get-FirstNode $task2 'RunLevel')) 'run level is LeastPrivilege'
-    $time2 = Get-FirstNode $task2 'TimeTrigger'
-    Assert-NotNull $time2 'TimeTrigger present in second xml'
-    if ($null -ne $time2) {
-        $rep2 = Get-ChildNode $time2 'Repetition'
-        Assert-Equal 'PT2M' (Get-NodeText (Get-ChildNode $rep2 'Interval')) 'repetition interval PT2M for poll 2'
+    $timeNodes = @($task2.GetElementsByTagName('TimeTrigger'))
+    Assert-Equal 2 $timeNodes.Count '30-second polling uses two staggered triggers'
+    if ($timeNodes.Count -eq 2) {
+        $firstRep = Get-ChildNode $timeNodes[0] 'Repetition'
+        $secondRep = Get-ChildNode $timeNodes[1] 'Repetition'
+        Assert-Equal 'PT1M' (Get-NodeText (Get-ChildNode $firstRep 'Interval')) 'first trigger repeats every minute'
+        Assert-Equal 'PT1M' (Get-NodeText (Get-ChildNode $secondRep 'Interval')) 'second trigger repeats every minute'
+        $firstStart = [datetime]::Parse((Get-NodeText (Get-ChildNode $timeNodes[0] 'StartBoundary')), [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        $secondStart = [datetime]::Parse((Get-NodeText (Get-ChildNode $timeNodes[1] 'StartBoundary')), [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        Assert-Equal 30 ([Math]::Abs(($secondStart.ToUniversalTime() - $firstStart.ToUniversalTime()).TotalSeconds)) 'triggers are staggered by 30 seconds'
     }
     $currentSid = $null
     try {

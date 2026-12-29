@@ -18,9 +18,11 @@ from unittest import mock
 
 from nitc_wifi import credentials, installer
 from nitc_wifi.config import (
+    DEFAULT_POLL_SECONDS,
     DEFAULT_PORTAL_URL,
     DEFAULT_PROFILE_NAME,
     DEFAULT_SSID,
+    load_config,
 )
 from nitc_wifi.installer import (
     InstallError,
@@ -47,20 +49,26 @@ class FakeBackend:
         self.delete_error = None
         self.delete_result = True
         self.available_result = True
+        self.existing_profiles = set()
 
     def available(self):
         self.available_calls += 1
         return self.available_result
 
+    def profile_exists(self, profile_name):
+        return profile_name in self.existing_profiles
+
     def create_profile(self, ssid, profile_name, interface=None):
         if self.create_error is not None:
             raise self.create_error
         self.created.append((ssid, profile_name, interface))
+        self.existing_profiles.add(profile_name)
 
     def delete_profile(self, ssid, profile_name):
         self.deleted.append((ssid, profile_name))
         if self.delete_error is not None:
             raise self.delete_error
+        self.existing_profiles.discard(profile_name)
         return self.delete_result
 
 
@@ -190,7 +198,7 @@ class InstallerTests(unittest.TestCase):
     # Template rendering and units
     # ------------------------------------------------------------------
     def test_render_units_contents(self):
-        service, timer = render_units(self.paths, 7)
+        service, timer = render_units(self.paths, 45)
         self.assertIn("Description=NITC WiFi Auto Login", service)
         self.assertNotIn("Standard mode", service)
         self.assertIn(f"ConditionPathExists={self.paths.config_path}", service)
@@ -198,17 +206,18 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("--mode", service)
         self.assertNotIn("@CONFIG_PATH@", service)
         self.assertNotIn("@BIN_PATH@", service)
-        self.assertIn("every 7 minute(s)", timer)
+        self.assertIn("every 45 second(s)", timer)
         self.assertIn("OnStartupSec=15s", timer)
         self.assertNotIn("OnBootSec", timer)
-        self.assertIn("OnUnitActiveSec=7min", timer)
+        self.assertIn("OnUnitActiveSec=45s", timer)
+        self.assertIn("AccuracySec=1s", timer)
         self.assertIn("WantedBy=timers.target", timer)
-        self.assertNotIn("@POLL_MINUTES@", timer)
+        self.assertNotIn("@POLL_SECONDS@", timer)
         self.assertNotIn("@TIMER_TRIGGER@", timer)
 
     def test_write_units_uses_user_dir(self):
         standard_paths = self.make_paths("units-standard")
-        written = write_units(standard_paths, 5)
+        written = write_units(standard_paths, 30)
         expected = [
             standard_paths.systemd_user_dir / "nitc-wifi.service",
             standard_paths.systemd_user_dir / "nitc-wifi.timer",
@@ -229,7 +238,7 @@ class InstallerTests(unittest.TestCase):
             ssid="CampusNet",
             profile_name="CampusProfile",
             portal_url=DEFAULT_PORTAL_URL,
-            poll_minutes=7,
+            poll_seconds=45,
             iface="wlan0",
         )
         code, out, err, backend, command_runner, credential_runner = self.run_install(
@@ -246,7 +255,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(cfg["Ssid"], "CampusNet")
         self.assertEqual(cfg["ProfileName"], "CampusProfile")
         self.assertEqual(cfg["PortalUrl"], DEFAULT_PORTAL_URL)
-        self.assertEqual(cfg["PollMinutes"], 7)
+        self.assertEqual(cfg["PollSeconds"], 45)
         self.assertEqual(cfg["Username"], "alice")
         self.assertEqual(cfg["TargetUser"], self.user)
         self.assertEqual(cfg["Backend"], "nmcli")
@@ -371,7 +380,7 @@ class InstallerTests(unittest.TestCase):
         first_opts = self.standard_options(
             ssid="CampusNet",
             profile_name="CampusProfile",
-            poll_minutes=7,
+            poll_seconds=45,
             iface="wlan0",
         )
         code, _out, err, _backend, _command_runner, _credentials = self.run_install(
@@ -389,7 +398,7 @@ class InstallerTests(unittest.TestCase):
         rerun_opts = self.standard_options(
             ssid=None,
             profile_name=None,
-            poll_minutes=None,
+            poll_seconds=None,
             iface=None,
             username=None,
             password_stdin=False,
@@ -405,7 +414,7 @@ class InstallerTests(unittest.TestCase):
         cfg = self.read_config()
         self.assertEqual(cfg["Ssid"], "CampusNet")
         self.assertEqual(cfg["ProfileName"], "CampusProfile")
-        self.assertEqual(cfg["PollMinutes"], 7)
+        self.assertEqual(cfg["PollSeconds"], 45)
         self.assertEqual(cfg["Interface"], "wlan0")
         self.assertEqual(cfg["Username"], "alice")
         self.assertEqual(cfg["TargetUser"], self.user)
@@ -445,6 +454,92 @@ class InstallerTests(unittest.TestCase):
             ],
         )
         self.assertIn("NITC WiFi Auto Login is installed", "\n".join(out))
+
+    def test_legacy_profile_name_is_migrated_to_ssid(self):
+        self.paths.config_dir.mkdir(parents=True, exist_ok=True)
+        legacy_config = {
+            "Version": 1,
+            "Ssid": DEFAULT_SSID,
+            "ProfileName": "NitcWifi-MBH2_WiFi",
+            "PortalUrl": DEFAULT_PORTAL_URL,
+            "ProbeUrl": "http://connectivitycheck.gstatic.com/generate_204",
+            "ProbeIpUrl": "http://1.1.1.1/",
+            "PollMinutes": 2,
+            "Username": "alice",
+            "TargetUser": self.user,
+            "Interface": "wlan0",
+            "Backend": "nmcli",
+            "StateDir": str(self.paths.user_state_dir(self.user)),
+            "InstalledAt": "2026-01-02T03:04:05.000000Z",
+        }
+        self.paths.config_path.write_text(json.dumps(legacy_config), encoding="utf-8")
+        backend = FakeBackend("nmcli")
+        backend.existing_profiles.add("NitcWifi-MBH2_WiFi")
+        code, out, err, backend, _command_runner, _credentials = self.run_install(
+            self.standard_options(), backend=backend
+        )
+        self.assertEqual(code, 0, err)
+        cfg = self.read_config()
+        self.assertEqual(cfg["ProfileName"], DEFAULT_PROFILE_NAME)
+        self.assertEqual(cfg["PollSeconds"], DEFAULT_POLL_SECONDS)
+        self.assertNotIn("PollMinutes", cfg)
+        self.assertTrue(cfg["ProfileManagedByApp"])
+        self.assertEqual(backend.created, [(DEFAULT_SSID, DEFAULT_SSID, "wlan0")])
+        self.assertEqual(backend.deleted, [(DEFAULT_SSID, "NitcWifi-MBH2_WiFi")])
+        self.assertIn(
+            "Removed legacy Wi-Fi profile 'NitcWifi-MBH2_WiFi'.",
+            "\n".join(out),
+        )
+
+    def test_preexisting_ssid_profile_is_not_claimed_or_deleted(self):
+        backend = FakeBackend("nmcli")
+        backend.existing_profiles.add(DEFAULT_PROFILE_NAME)
+        code, _out, err, backend, _command_runner, _credentials = self.run_install(
+            self.standard_options(), backend=backend
+        )
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.read_config()["ProfileManagedByApp"])
+
+        uninstall_backend = FakeBackend("nmcli")
+        out = []
+        err = []
+        code = perform_uninstall(
+            UninstallOptions(),
+            self.paths,
+            backend=uninstall_backend,
+            command_runner=RecordingRunner(),
+            credential_runner=RecordingRunner(credential_handler),
+            out=out.append,
+            err=err.append,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(uninstall_backend.deleted, [])
+        self.assertIn(
+            f"Wi-Fi profile '{DEFAULT_PROFILE_NAME}' was not created by this app; left unchanged.",
+            "\n".join(out),
+        )
+
+    def test_load_config_migrates_legacy_poll_minutes(self):
+        base = {
+            "Version": 1,
+            "Ssid": "CampusNet",
+            "ProfileName": "CampusProfile",
+            "PortalUrl": DEFAULT_PORTAL_URL,
+        }
+        path = Path(self.tmp.name) / "poll-config.json"
+
+        path.write_text(json.dumps({**base, "PollMinutes": 2}), encoding="utf-8")
+        self.assertEqual(load_config(path)["PollSeconds"], 30)
+        self.assertNotIn("PollMinutes", load_config(path))
+
+        path.write_text(json.dumps({**base, "PollMinutes": 5}), encoding="utf-8")
+        self.assertEqual(load_config(path)["PollSeconds"], 300)
+
+        path.write_text(
+            json.dumps({**base, "PollSeconds": 45, "PollMinutes": 2}),
+            encoding="utf-8",
+        )
+        self.assertEqual(load_config(path)["PollSeconds"], 45)
 
     def test_rerun_interactive_prompt_keeps_credentials(self):
         code, _out, err, _backend, _command_runner, _credentials = self.run_install(
@@ -589,7 +684,7 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("ActiveConnect", cfg)
         self.assertEqual(cfg["Ssid"], "LegacySSID")
         self.assertEqual(cfg["ProfileName"], "LegacyProfile")
-        self.assertEqual(cfg["PollMinutes"], 5)
+        self.assertEqual(cfg["PollSeconds"], 300)
         self.assertEqual(cfg["Interface"], "wlan0")
         self.assertEqual(cfg["Username"], "alice")
         self.assertEqual(cfg["TargetUser"], self.user)
@@ -722,29 +817,29 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(backend.created, [])
         self.assertEqual(credential_runner.calls, [])
 
-    def test_poll_minutes_bounds_and_integer_validation(self):
-        for value in (0, -5, 1441, "abc", "1.5"):
+    def test_poll_seconds_bounds_and_integer_validation(self):
+        for value in (0, -5, 9, 86401, "abc", "1.5"):
             with self.subTest(value=value):
                 paths = self.make_paths("bad-poll-" + str(value))
-                opts = self.standard_options(poll_minutes=value)
+                opts = self.standard_options(poll_seconds=value)
                 code, _out, err, backend, _command_runner, credential_runner = self.run_install(
                     opts, paths=paths
                 )
                 self.assertEqual(code, 1)
-                self.assertIn("Poll minutes must be", "\n".join(err))
+                self.assertIn("Poll seconds must be", "\n".join(err))
                 self.assertEqual(backend.created, [])
                 self.assertEqual(credential_runner.calls, [])
                 self.assertFalse(paths.config_path.exists())
 
-        for value in (1, 1440):
+        for value in (10, 86400):
             with self.subTest(valid_value=value):
                 paths = self.make_paths("valid-poll-" + str(value))
-                opts = self.standard_options(poll_minutes=value)
+                opts = self.standard_options(poll_seconds=value)
                 code, _out, err, _backend, _command_runner, _credentials = self.run_install(
                     opts, paths=paths
                 )
                 self.assertEqual(code, 0, err)
-                self.assertEqual(self.read_config(paths)["PollMinutes"], value)
+                self.assertEqual(self.read_config(paths)["PollSeconds"], value)
 
     def test_non_interactive_requires_username_and_password(self):
         cases = [

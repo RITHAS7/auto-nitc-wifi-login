@@ -169,6 +169,9 @@ class NetworkManagerBackend:
                 names.append(_nmcli_unescape(line).strip())
         return names
 
+    def profile_exists(self, profile_name: str) -> bool:
+        return profile_name in self._connection_names()
+
     def current_ssid(self, interface: Optional[str] = None) -> Optional[str]:
         iface = interface or self.get_interface()
         if not iface:

@@ -20,9 +20,12 @@ from .util import (
 
 
 DEFAULT_SSID = "MBH2_WiFi"
-DEFAULT_PROFILE_NAME = "NitcWifi-MBH2_WiFi"
+DEFAULT_PROFILE_NAME = DEFAULT_SSID
+LEGACY_DEFAULT_PROFILE_NAME = "NitcWifi-MBH2_WiFi"
 DEFAULT_PORTAL_URL = "http://172.20.28.1:8002/index.php?zone=hostelzone"
-DEFAULT_POLL_MINUTES = 2
+DEFAULT_POLL_SECONDS = 30
+MIN_POLL_SECONDS = 10
+MAX_POLL_SECONDS = 86400
 DEFAULT_CONFIG_PATH = "/etc/nitc-wifi/config.json"
 
 
@@ -126,28 +129,48 @@ def load_config(path: Optional[Path | str] = None) -> dict:
     if not is_valid_http_url(probe_ip_url):
         probe_ip_url = DEFAULT_PROBE_IP_URL
 
-    poll_minutes = DEFAULT_POLL_MINUTES
-    raw_poll = obj.get("PollMinutes")
-    if raw_poll is not None:
+    poll_seconds = DEFAULT_POLL_SECONDS
+    raw_seconds = obj.get("PollSeconds")
+    parsed_seconds = False
+    if raw_seconds is not None:
         try:
-            parsed = int(raw_poll)
-            if 1 <= parsed <= 1440:
-                poll_minutes = parsed
+            parsed = int(raw_seconds)
+            if MIN_POLL_SECONDS <= parsed <= MAX_POLL_SECONDS:
+                poll_seconds = parsed
+                parsed_seconds = True
         except (TypeError, ValueError):
             pass
+    if not parsed_seconds:
+        raw_minutes = obj.get("PollMinutes")
+        if raw_minutes is not None:
+            try:
+                parsed = int(raw_minutes)
+                # The old default was 2 minutes; migrate it to the new
+                # 30-second default. Preserve deliberately customized values.
+                if parsed == 2:
+                    poll_seconds = DEFAULT_POLL_SECONDS
+                elif 1 <= parsed <= 1440:
+                    poll_seconds = max(MIN_POLL_SECONDS, min(MAX_POLL_SECONDS, parsed * 60))
+            except (TypeError, ValueError):
+                pass
 
     def text_field(name: str) -> str:
         value = obj.get(name)
         return "" if value is None else str(value)
 
+    managed_profile = True
+    if "ProfileManagedByApp" in obj:
+        managed_profile = bool(obj.get("ProfileManagedByApp"))
+
     return {
         "Version": obj.get("Version", 1),
         "Ssid": ssid,
         "ProfileName": profile_name,
+        "ProfileManagedByApp": managed_profile,
         "PortalUrl": portal_url,
         "ProbeUrl": probe_url,
         "ProbeIpUrl": probe_ip_url,
-        "PollMinutes": poll_minutes,
+        "PollSeconds": poll_seconds,
         "Username": text_field("Username"),
         "TargetUser": text_field("TargetUser"),
         "Interface": text_field("Interface"),

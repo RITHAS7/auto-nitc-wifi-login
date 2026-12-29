@@ -159,7 +159,7 @@ executed directly during development. The app refuses to run as root.
   libsecret.
 - **Triggers and polling:** per-user LaunchAgent watching SystemConfiguration
   paths plus a 30-second timer, compared with the Windows Scheduled Task and
-  Linux systemd user timer (both default to 2 minutes).
+  Linux systemd user timer (all three default to 30 seconds).
 - **Portal compatibility:** adds FortiGate login handling and portal TLS
   certificate pinning.
 - **Hidden SSID handling:** explicitly restricts trusted portal hosts when

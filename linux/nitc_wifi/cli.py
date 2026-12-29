@@ -52,7 +52,7 @@ def _status_payload(config_path_value: Path) -> tuple[int, dict]:
             "PortalUrl": cfg.get("PortalUrl", ""),
             "ProbeUrl": cfg.get("ProbeUrl", ""),
             "ProbeIpUrl": cfg.get("ProbeIpUrl", ""),
-            "PollMinutes": cfg.get("PollMinutes"),
+            "PollSeconds": cfg.get("PollSeconds"),
             "Username": cfg.get("Username", ""),
             "TargetUser": cfg.get("TargetUser", ""),
             "StateDir": str(paths.state_dir),
@@ -89,7 +89,7 @@ def _print_status(payload: dict) -> None:
     if payload.get("Interface"):
         print(f"  Interface         : {payload['Interface']}")
     print(f"  Portal URL        : {payload['PortalUrl']}")
-    print(f"  Poll interval     : {payload['PollMinutes']} minute(s)")
+    print(f"  Poll interval     : {payload['PollSeconds']} second(s)")
     print(f"  NITC username     : {payload['Username'] or '(not set)'}")
     if payload.get("TargetUser"):
         print(f"  Target user       : {payload['TargetUser']}")
@@ -155,7 +155,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
         user=args.user,
         ssid=args.ssid,
         portal_url=args.portal_url,
-        poll_minutes=args.poll_minutes,
+        poll_seconds=args.poll_seconds,
         iface=args.iface,
         profile_name=args.profile_name,
         username=args.username,
@@ -197,7 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--ssid", default=None)
     p_install.add_argument("--profile-name", default=None)
     p_install.add_argument("--portal-url", default=None)
-    p_install.add_argument("--poll-minutes", type=int, default=None)
+    p_install.add_argument("--poll-seconds", type=int, default=None)
     p_install.add_argument("--iface", default=None)
     p_install.add_argument("--username", default=None)
     p_install.add_argument(

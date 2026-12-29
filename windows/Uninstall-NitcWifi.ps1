@@ -158,6 +158,8 @@ try {
     $configFound = Test-Path -LiteralPath $configPath -PathType Leaf
     $profileToDelete = $null
     $legacyProfileName = $false
+    $profileLeftUntouched = $false
+    $profileManagedByApp = $true
     $legacyElevated = $false
     $profileNameFromConfig = ''
     $ssid = 'MBH2_WiFi'
@@ -172,6 +174,12 @@ try {
             if (($null -ne $profileProp) -and ($null -ne $profileProp.Value) -and (-not [string]::IsNullOrWhiteSpace([string]$profileProp.Value))) {
                 $profileNameFromConfig = ([string]$profileProp.Value).Trim()
             }
+            $managedProp = $null
+            if ($null -ne $cfg) { $managedProp = $cfg.PSObject.Properties['ProfileManagedByApp'] }
+            if (($null -ne $managedProp) -and ($null -ne $managedProp.Value)) {
+                if (($managedProp.Value -is [bool]) -and (-not $managedProp.Value)) { $profileManagedByApp = $false }
+                elseif ([string]$managedProp.Value -ieq 'false') { $profileManagedByApp = $false }
+            }
             $activeProp = $null
             if ($null -ne $cfg) { $activeProp = $cfg.PSObject.Properties['ActiveConnect'] }
             if (($null -ne $activeProp) -and ($null -ne $activeProp.Value)) {
@@ -181,7 +189,10 @@ try {
         } catch {
             Write-Host ("Warning: could not read the saved configuration (" + ($_.Exception.Message -replace '\s+', ' ') + "). Using the default SSID.") -ForegroundColor Yellow
         }
-        if (-not [string]::IsNullOrWhiteSpace($profileNameFromConfig)) {
+        if (-not $profileManagedByApp) {
+            $profileLeftUntouched = $true
+            $profileToDelete = $null
+        } elseif (-not [string]::IsNullOrWhiteSpace($profileNameFromConfig)) {
             $profileToDelete = $profileNameFromConfig
         } else {
             $legacyProfileName = $true
@@ -265,7 +276,9 @@ try {
         #    (for example no Wi-Fi adapter) is tolerated and reported.
         # --------------------------------------------------------------
         if ($null -eq $profileToDelete) {
-            if (-not $configFound) {
+            if ($profileLeftUntouched) {
+                Write-Host ("Wi-Fi profile '" + $profileNameFromConfig + "' was not created by this app; left unchanged.")
+            } elseif (-not $configFound) {
                 Write-Host 'No saved installation configuration was found; skipped removing a Wi-Fi profile.'
             } else {
                 Write-Host 'No usable Wi-Fi profile name was found in the configuration; skipped removing a Wi-Fi profile.'

@@ -67,7 +67,7 @@ command.
 | Background checks | Current user, per-user Scheduled Task | Desktop user systemd user service/timer | Current user LaunchAgent, no sudo |
 | Credentials | Windows DPAPI (`%LOCALAPPDATA%\NitcWifi\credentials.dat`) | libsecret via `secret-tool` | Login Keychain item (`security`) |
 | Backend | `netsh` Wi-Fi profiles | NetworkManager (`nmcli`), then `wpa_supplicant` (`wpa_cli`), then `iwd` (`iwctl`) | `networksetup`/`ipconfig`, with curl bound to the Wi-Fi adapter |
-| Default poll | 2 minutes | 2 minutes | 30 seconds |
+| Default poll | 30 seconds | 30 seconds | 30 seconds |
 | Extras | Automatic Wi-Fi profile creation/priority via `netsh` | Automatic Wi-Fi profile creation for the detected backend | Portal TLS certificate pinning; FortiGate login support |
 | Guide | [`windows/README.md`](windows/README.md) | [`linux/README.md`](linux/README.md) | [`mac/README.md`](mac/README.md) |
 
@@ -168,8 +168,10 @@ All implementations:
 
 - Check connection/login periodically and at login/boot, plus network-change
   triggers where the platform supports them.
-- Use the saved Wi-Fi auto-connect profile and never switch or disconnect other
-  wireless networks.
+- Use the saved Wi-Fi auto-connect profile (`MBH2_WiFi` by default) and never
+  switch or disconnect other wireless networks. Windows and Linux no longer
+  create a `NitcWifi-MBH2_WiFi` alias profile; a pre-existing profile is reused
+  and left in place on uninstall.
 - Handle generic HTML login forms, cookies, meta/JavaScript redirects, terms
   interstitials, Sophos portals, and a pfSense direct-POST fallback. The macOS
   version also handles FortiGate ("Campus Networking Centre") portals.

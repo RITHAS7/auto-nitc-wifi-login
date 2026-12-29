@@ -18,8 +18,10 @@ SSID of the network to log in to. Defaults to MBH2_WiFi.
 .PARAMETER PortalUrl
 Captive portal login URL. Its host must be an allowed NITC/private host.
 
-.PARAMETER PollMinutes
-How often the scheduled task runs. Defaults to 2.
+.PARAMETER PollSeconds
+How often the scheduled task checks the connection, in seconds. Defaults to 30.
+Values below 60 must divide 60 (10, 12, 15, 20, or 30); larger values can be
+any number of seconds up to 86400.
 
 .PARAMETER Username
 Portal username. If omitted, the installer prompts (or keeps existing saved
@@ -44,8 +46,8 @@ Register the scheduled task but do not start it immediately.
 param(
     [string]$Ssid = 'MBH2_WiFi',
     [string]$PortalUrl = 'http://172.20.28.1:8002/index.php?zone=hostelzone',
-    [ValidateRange(1, 1440)]
-    [int]$PollMinutes = 2,
+    [ValidateRange(10, 86400)]
+    [int]$PollSeconds = 30,
     [string]$Username,
     [Security.SecureString]$Password,
     [switch]$NonInteractive,
@@ -204,10 +206,11 @@ try {
     # supplied on this re-run.
     $effectiveSsid = $Ssid
     $effectivePortalUrl = $PortalUrl
-    $effectivePollMinutes = $PollMinutes
+    $effectivePollSeconds = $PollSeconds
     $probeUrl = 'http://connectivitycheck.gstatic.com/generate_204'
     $probeIpUrl = 'http://1.1.1.1/'
     $existingProfileName = ''
+    $existingProfileManaged = $true
     $previousActiveConnect = $false
     $previousHasConfig = ($null -ne $existingConfig)
     if ($null -ne $existingConfig) {
@@ -219,11 +222,26 @@ try {
         if ((-not $PSBoundParameters.ContainsKey('PortalUrl')) -and ($null -ne $p) -and ($null -ne $p.Value) -and (-not [string]::IsNullOrWhiteSpace([string]$p.Value))) {
             $effectivePortalUrl = [string]$p.Value
         }
-        $p = $existingConfig.PSObject.Properties['PollMinutes']
-        if ((-not $PSBoundParameters.ContainsKey('PollMinutes')) -and ($null -ne $p) -and ($null -ne $p.Value)) {
+        $loadedPollSeconds = $false
+        $p = $existingConfig.PSObject.Properties['PollSeconds']
+        if ((-not $PSBoundParameters.ContainsKey('PollSeconds')) -and ($null -ne $p) -and ($null -ne $p.Value)) {
             $parsedPoll = 0
-            if ([int]::TryParse([string]$p.Value, [ref]$parsedPoll) -and $parsedPoll -ge 1 -and $parsedPoll -le 1440) {
-                $effectivePollMinutes = $parsedPoll
+            if ([int]::TryParse([string]$p.Value, [ref]$parsedPoll) -and $parsedPoll -ge 10 -and $parsedPoll -le 86400) {
+                $effectivePollSeconds = $parsedPoll
+                $loadedPollSeconds = $true
+            }
+        }
+        $p = $existingConfig.PSObject.Properties['PollMinutes']
+        if ((-not $PSBoundParameters.ContainsKey('PollSeconds')) -and (-not $loadedPollSeconds) -and ($null -ne $p) -and ($null -ne $p.Value)) {
+            $parsedPollMinutes = 0
+            if ([int]::TryParse([string]$p.Value, [ref]$parsedPollMinutes) -and $parsedPollMinutes -ge 1 -and $parsedPollMinutes -le 1440) {
+                # The old default was 2 minutes; migrate it to the new
+                # 30-second default. Preserve deliberately customized values.
+                if ($parsedPollMinutes -eq 2) {
+                    $effectivePollSeconds = 30
+                } else {
+                    $effectivePollSeconds = $parsedPollMinutes * 60
+                }
             }
         }
         $p = $existingConfig.PSObject.Properties['ProbeUrl']
@@ -237,6 +255,11 @@ try {
         $p = $existingConfig.PSObject.Properties['ProfileName']
         if (($null -ne $p) -and ($null -ne $p.Value) -and (-not [string]::IsNullOrWhiteSpace([string]$p.Value))) {
             $existingProfileName = ([string]$p.Value).Trim()
+        }
+        $p = $existingConfig.PSObject.Properties['ProfileManagedByApp']
+        if (($null -ne $p) -and ($null -ne $p.Value)) {
+            if (($p.Value -is [bool]) -and (-not $p.Value)) { $existingProfileManaged = $false }
+            elseif ([string]$p.Value -ieq 'false') { $existingProfileManaged = $false }
         }
         $p = $existingConfig.PSObject.Properties['ActiveConnect']
         if ($null -ne $p -and $null -ne $p.Value) {
@@ -281,6 +304,9 @@ try {
     }
     if (-not (Test-AllowedPortalHost -HostName $portalUri.Host)) {
         throw ("PortalUrl host '" + $portalUri.Host + "' is not an allowed NITC or private network host. Use the default NITC portal URL.")
+    }
+    if ($effectivePollSeconds -lt 60 -and ((60 % $effectivePollSeconds) -ne 0)) {
+        throw 'PollSeconds below 60 must divide 60 (10, 12, 15, 20, or 30).'
     }
 
     # ------------------------------------------------------------------
@@ -386,11 +412,9 @@ try {
     # ------------------------------------------------------------------
     # Wi-Fi auto-connect profile (open network, auto connection).
     #
-    # A current-user profile usually uses the SSID as its name. Windows also
-    # permits an all-user (or Group Policy) profile with that name, in which
-    # case adding the current-user profile with the same name is refused. Use
-    # a distinct current-user profile name for the same SSID in that case, so
-    # an existing profile is never overwritten or deleted.
+    # The profile is always named after the SSID. If Windows already has a
+    # profile with that name for the same network (for example an all-user
+    # profile), reuse it instead of creating a second profile with an alias.
     # ------------------------------------------------------------------
     $installDirExistedBefore = Test-Path -LiteralPath $installDir -PathType Container
     if (-not (Test-Path -LiteralPath $installDir -PathType Container)) {
@@ -398,47 +422,72 @@ try {
     }
 
     $profilePath = Join-Path $installDir 'wifi-profile.xml'
-    $candidateNames = New-Object System.Collections.Generic.List[string]
-    $fallbackProfileName = 'NitcWifi-' + $effectiveSsid
-    if ($fallbackProfileName.Length -gt 32) { $fallbackProfileName = $fallbackProfileName.Substring(0, 32) }
-
-    $initialNames = @()
-    if (-not [string]::IsNullOrWhiteSpace($existingProfileName)) { $initialNames += $existingProfileName }
-    if ($initialNames -notcontains $effectiveSsid) { $initialNames += $effectiveSsid }
-    if ($initialNames -notcontains $fallbackProfileName) { $initialNames += $fallbackProfileName }
-    foreach ($candidate in $initialNames) {
-        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
-        if ($candidate.Contains('"') -or ($candidate -match "[`r`n]") -or ($candidate.IndexOfAny([char[]]@('*', '?')) -ge 0)) { continue }
-        if (-not $candidateNames.Contains($candidate)) { [void]$candidateNames.Add($candidate) }
-    }
-
-    $profileName = $null
-    $lastProfileError = ''
-    $lastExitCode = -1
-    foreach ($candidate in $candidateNames) {
-        $profileXml = (@(New-NitcWifiProfileXml -Ssid $effectiveSsid -ProfileName $candidate) -join "`n")
-        [System.IO.File]::WriteAllText($profilePath, $profileXml, $utf8NoBom)
-        $addArgs = @('wlan', 'add', 'profile', ('filename="' + $profilePath + '"'), 'user=current')
-        $addResult = Invoke-Netsh -Arguments $addArgs
-        if ($addResult.ExitCode -eq 0) {
-            $profileName = $candidate
-            break
+    $profileName = $effectiveSsid
+    $profileManaged = $true
+    $profileExistedBefore = $false
+    $profileXml = (@(New-NitcWifiProfileXml -Ssid $effectiveSsid -ProfileName $profileName) -join "`n")
+    [System.IO.File]::WriteAllText($profilePath, $profileXml, $utf8NoBom)
+    $addArgs = @('wlan', 'add', 'profile', ('filename="' + $profilePath + '"'), 'user=current')
+    $addResult = Invoke-Netsh -Arguments $addArgs
+    if ($addResult.ExitCode -eq 0) {
+        Write-Host ("Added Wi-Fi auto-connect profile for '" + $effectiveSsid + "'.")
+    } elseif ($addResult.Output -match '(?i)already exists') {
+        $showResult = Invoke-Netsh -Arguments @('wlan', 'show', 'profile', ('name="' + $profileName + '"'))
+        $existingSsid = ''
+        if ($showResult.ExitCode -eq 0) {
+            $ssidMatch = [regex]::Match([string]$showResult.Output, '(?im)^\s*SSID name\s*:\s*"?([^"\r\n]+)"?\s*$')
+            if ($ssidMatch.Success) {
+                $existingSsid = $ssidMatch.Groups[1].Value.Trim()
+            }
         }
-        $lastProfileError = $addResult.Output
-        $lastExitCode = $addResult.ExitCode
-        # Only a name conflict is worth retrying with another profile name.
-        if ($addResult.Output -notmatch '(?i)already exists') { break }
-    }
-    if ($null -eq $profileName) {
+        if (-not [string]::IsNullOrWhiteSpace($existingSsid) -and [string]::Equals($existingSsid, $effectiveSsid, [System.StringComparison]::Ordinal)) {
+            $profileExistedBefore = $true
+            Write-Host ("Using existing Wi-Fi profile '" + $profileName + "' for network '" + $effectiveSsid + "'.")
+            $autoResult = Invoke-Netsh -Arguments @('wlan', 'set', 'profileparameter', ('name="' + $profileName + '"'), 'connectionmode=auto')
+            if ($autoResult.ExitCode -ne 0) {
+                Write-Host ("Warning: could not enable automatic connection on existing profile '" + $profileName + "': " + $autoResult.Output) -ForegroundColor Yellow
+            }
+        } else {
+            if (-not $installDirExistedBefore) {
+                Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            throw ("A Wi-Fi profile named '" + $profileName + "' already exists for a different network. Rename or remove that profile and run the installer again; this app will not create a different profile name.")
+        }
+    } else {
         if (-not $installDirExistedBefore) {
             Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
         }
-        throw ("Failed to add the Wi-Fi profile for '" + $effectiveSsid + "' (netsh exit code " + $lastExitCode + "): " + $lastProfileError)
+        throw ("Failed to add the Wi-Fi profile for '" + $effectiveSsid + "' (netsh exit code " + $addResult.ExitCode + "): " + $addResult.Output)
     }
-    if ([string]::Equals($profileName, $effectiveSsid, [System.StringComparison]::Ordinal)) {
-        Write-Host ("Added Wi-Fi auto-connect profile for '" + $effectiveSsid + "'.")
+
+    if ($profileExistedBefore) {
+        if ($previousHasConfig -and [string]::Equals($existingProfileName, $profileName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $profileManaged = $existingProfileManaged
+        } else {
+            $profileManaged = $false
+        }
     } else {
-        Write-Host ("Added Wi-Fi auto-connect profile '" + $profileName + "' for network '" + $effectiveSsid + "' (kept any existing profile with the SSID name).")
+        $profileManaged = $true
+    }
+
+    # Remove the old fallback profile created by earlier versions, but only
+    # when it belongs to the current user and was created by this app.
+    $legacyFallbackName = 'NitcWifi-' + $effectiveSsid
+    if ($legacyFallbackName.Length -gt 32) { $legacyFallbackName = $legacyFallbackName.Substring(0, 32) }
+    if ($previousHasConfig -and $existingProfileManaged -and (-not [string]::Equals($existingProfileName, $profileName, [System.StringComparison]::OrdinalIgnoreCase)) -and [string]::Equals($existingProfileName, $legacyFallbackName, [System.StringComparison]::OrdinalIgnoreCase)) {
+        try {
+            $legacyShow = Invoke-Netsh -Arguments @('wlan', 'show', 'profile', ('name="' + $existingProfileName + '"'))
+            if (($legacyShow.ExitCode -eq 0) -and ($legacyShow.Output -match '(?i)Applied:\s*Current User Profile')) {
+                $legacyDelete = Invoke-Netsh -Arguments @('wlan', 'delete', 'profile', ('name="' + $existingProfileName + '"'))
+                if ($legacyDelete.ExitCode -eq 0) {
+                    Write-Host ("Removed legacy Wi-Fi profile '" + $existingProfileName + "'.")
+                } else {
+                    Write-Host ("Warning: could not remove legacy Wi-Fi profile '" + $existingProfileName + "': " + $legacyDelete.Output) -ForegroundColor Yellow
+                }
+            }
+        } catch {
+            Write-Host ("Warning: could not remove legacy Wi-Fi profile '" + $existingProfileName + "': " + ($_.Exception.Message -replace '\s+', ' ')) -ForegroundColor Yellow
+        }
     }
 
     # Prefer the configured network over other saved networks when possible.
@@ -472,15 +521,16 @@ try {
     # Write configuration.
     # ------------------------------------------------------------------
     $config = [ordered]@{
-        Version       = 1
-        Ssid          = $effectiveSsid
-        ProfileName   = $profileName
-        PortalUrl     = $effectivePortalUrl
-        ProbeUrl      = $probeUrl
-        ProbeIpUrl    = $probeIpUrl
-        PollMinutes   = $effectivePollMinutes
-        InstalledAt   = (Get-Date).ToUniversalTime().ToString('o')
-        TaskName      = $taskName
+        Version              = 1
+        Ssid                 = $effectiveSsid
+        ProfileName          = $profileName
+        ProfileManagedByApp  = $profileManaged
+        PortalUrl            = $effectivePortalUrl
+        ProbeUrl             = $probeUrl
+        ProbeIpUrl           = $probeIpUrl
+        PollSeconds          = $effectivePollSeconds
+        InstalledAt          = (Get-Date).ToUniversalTime().ToString('o')
+        TaskName             = $taskName
     }
     $configJson = (($config | ConvertTo-Json -Depth 4) -replace "`r?`n", "`r`n") + "`r`n"
     [System.IO.File]::WriteAllText($paths.ConfigPath, $configJson, $utf8NoBom)
@@ -573,7 +623,7 @@ try {
     # ------------------------------------------------------------------
     # Register the scheduled task.
     # ------------------------------------------------------------------
-    $taskXml = (@(New-NitcWifiTaskXml -InstallDir $installDir -PollMinutes $effectivePollMinutes -Ssid $effectiveSsid) -join "`n")
+    $taskXml = (@(New-NitcWifiTaskXml -InstallDir $installDir -PollSeconds $effectivePollSeconds -Ssid $effectiveSsid) -join "`n")
     try {
         Register-ScheduledTask -TaskName $taskName -Xml $taskXml -Force -ErrorAction Stop | Out-Null
     } catch {
@@ -604,7 +654,7 @@ try {
     Write-Host ("  Configured SSID   : " + $effectiveSsid)
     Write-Host ("  Wi-Fi profile     : " + $profileName)
     Write-Host ("  Portal URL        : " + $effectivePortalUrl)
-    Write-Host ("  Poll interval     : " + $effectivePollMinutes + " minute(s)")
+    Write-Host ("  Poll interval     : " + $effectivePollSeconds + " second(s)")
     Write-Host ("  Task name         : " + $taskName)
     Write-Host ("  Task first start  : " + $taskStartNote)
     Write-Host ("  Install directory : " + $installDir)

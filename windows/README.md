@@ -10,14 +10,14 @@ This is an unofficial project, not affiliated with NITC. Use it only with your o
 
 - Saves an open, auto-connect Wi-Fi profile for `MBH2_WiFi` for the current Windows user, so Windows joins it automatically when the laptop is in range.
 - Registers a hidden per-user Scheduled Task, `NitcWifi-AutoLogin`, that signs in to the captive portal whenever the network is not yet online.
-- Keeps checking (every 2 minutes by default) and signs in again when the portal session expires.
+- Keeps checking (every 30 seconds by default) and signs in again when the portal session expires.
 - Everything is per Windows user: config, credentials, task and Wi-Fi profile. Each user on the PC installs separately. No administrator rights are needed.
 - After installation, the app is self-contained in `%LOCALAPPDATA%\NitcWifi`; it does not need the repository.
 
 ## How it works
 
-1. **Wi-Fi auto-connect.** The installer writes a WLAN profile (open authentication, no encryption, automatic connection) for `MBH2_WiFi` and adds it for the current user with `netsh wlan add profile ... user=current`. Normally the profile is named `MBH2_WiFi`. If Windows already has an all-user or Group Policy profile with that name, adding a current-user profile with the same name is refused, so the installer adds a current-user profile named `NitcWifi-MBH2_WiFi` for the same SSID instead. That keeps any pre-existing profile untouched. It then tries (best effort) to make the new profile preferred on the Wi-Fi adapter. Windows connects when the network is in range.
-2. **Hidden Scheduled Task.** `NitcWifi-AutoLogin` runs as the current user with a limited (non-elevated) token and starts `C:\Windows\System32\wscript.exe "<install dir>\run-hidden.vbs"`, which launches a hidden Windows PowerShell process running `NitcWifi.ps1` and waits for it to finish so Task Scheduler records its exit code. Triggers: at user logon (10 s delay), when Windows reports a network connection (NetworkProfile event 10000, 5 s delay), and every `PollMinutes` minutes (default 2) indefinitely. Only one run at a time; overlapping starts are ignored. Battery operation is allowed and missed starts run when possible.
+1. **Wi-Fi auto-connect.** The installer writes a WLAN profile (open authentication, no encryption, automatic connection) for `MBH2_WiFi` and adds it for the current user with `netsh wlan add profile ... user=current`. The profile is always named `MBH2_WiFi`; if a profile with that name already exists for the same SSID (for example an all-user or Group Policy profile), the installer reuses it and leaves its ownership untouched instead of creating a second profile. If an app-created legacy `NitcWifi-MBH2_WiFi` profile is found, the installer removes it after the `MBH2_WiFi` profile is ready. The installer then tries (best effort) to make the profile preferred on the Wi-Fi adapter. Windows connects when the network is in range.
+2. **Hidden Scheduled Task.** `NitcWifi-AutoLogin` runs as the current user with a limited (non-elevated) token and starts `C:\Windows\System32\wscript.exe "<install dir>\run-hidden.vbs"`, which launches a hidden Windows PowerShell process running `NitcWifi.ps1` and waits for it to finish so Task Scheduler records its exit code. Triggers: at user logon (10 s delay), when Windows reports a network connection (NetworkProfile event 10000, 5 s delay), and every `PollSeconds` seconds (default 30) indefinitely. Task Scheduler's minimum repetition unit is one minute, so for defaults below 60 seconds the task uses staggered one-minute repeating triggers (two triggers offset by 30 seconds for the default). Only one run at a time; overlapping starts are ignored. Battery operation is allowed and missed starts run when possible.
 3. **Captive-portal detection.** On `MBH2_WiFi` a raw HTTP GET of `http://connectivitycheck.gstatic.com/generate_204` (fallback `http://1.1.1.1/` if that fails) classifies the network:
    - HTTP 204, or a normal 2xx page with no redirect and no password form: **Online** -> nothing to do.
    - HTTP redirect, HTML meta/JavaScript redirect, or a page containing a password form: **Captive** -> log in.
@@ -29,7 +29,7 @@ This is an unofficial project, not affiliated with NITC. Use it only with your o
    - After submitting, it waits briefly and probes again. Success is reported only if the network is actually online.
 6. **Credentials (DPAPI).** The installer prompts for the NITC username and password (password input is hidden) and stores them in `credentials.dat` encrypted with Windows DPAPI for the current user. No plaintext password is written to disk, and the log never contains the password. `config.json`, `state.json` and the log hold no secrets.
 7. **Credential safety.** Credentials are sent only to allowed hosts: private IPv4 addresses (10/8, 172.16/12, 192.168/16), loopback, link-local, `nitc.ac.in` and its subdomains, plus the configured portal host and a previously learned portal host. If a probe points anywhere else, nothing is sent there. TLS certificate errors are tolerated only for allowed hosts.
-8. **Continuous checking.** The repeating trigger runs the check every 2 minutes by default. If online, it exits quietly. If captive, it logs in again. Repeated warnings are written at most once per 15 minutes (login failures once per 10 minutes). `nitc-wifi.log` rotates to `nitc-wifi.log.old` when it exceeds 512 KB.
+8. **Continuous checking.** The repeating trigger runs the check every 30 seconds by default. If online, it exits quietly. If captive, it logs in again. Repeated warnings are written at most once per 15 minutes (login failures once per 10 minutes). `nitc-wifi.log` rotates to `nitc-wifi.log.old` when it exceeds 512 KB.
 
 ## Requirements
 
@@ -84,7 +84,7 @@ The `.cmd` wrappers pause at the end so you can read the output.
 - If an installation already exists it asks `Keep existing saved credentials? [Y/n]`. Enter keeps the saved username and password. Answer `n` to enter new credentials.
 - Credentials are encrypted with Windows DPAPI for the current Windows user and written to `%LOCALAPPDATA%\NitcWifi\credentials.dat`. Only that Windows user on that PC can decrypt the file.
 - Never put the password in the repository, a script, or a command line. Use the prompt. For scripted installs there are `-Username` and `-Password <SecureString>` parameters with `-NonInteractive`, but obtain the SecureString interactively (for example `Read-Host -AsSecureString`), never as literal text.
-- Optional installer parameters: `-Ssid` (default `MBH2_WiFi`), `-PortalUrl` (its host must be an allowed private/NITC host), `-PollMinutes` (1-1440, default 2), `-SkipTaskStart`.
+- Optional installer parameters: `-Ssid` (default `MBH2_WiFi`), `-PortalUrl` (its host must be an allowed private/NITC host), `-PollSeconds` (10-86400, default 30; values below 60 must divide 60), `-SkipTaskStart`.
 - The installer finishes by printing the task name, task start state, install/log paths, and the installed commands.
 
 ## After install
@@ -99,7 +99,7 @@ Installed files under `%LOCALAPPDATA%\NitcWifi` (usually `C:\Users\<you>\AppData
 | `Install-NitcWifi.ps1` | Installed copy of the installer, for changing credentials or settings without the repo. |
 | `NitcWifi.ps1`, `NitcWifi.Core.psm1`, `Status-NitcWifi.ps1`, `Uninstall-NitcWifi.ps1`, `run-hidden.vbs` | Application files. |
 | `wifi-profile.xml` | Generated Wi-Fi profile that was added. Its profile name is in `config.json` as `ProfileName`. |
-| `config.json` | Settings: `Version`, `Ssid`, `ProfileName`, `PortalUrl`, `ProbeUrl`, `ProbeIpUrl`, `PollMinutes`, `InstalledAt`, `TaskName`. No secrets. |
+| `config.json` | Settings: `Version`, `Ssid`, `ProfileName`, `ProfileManagedByApp`, `PortalUrl`, `ProbeUrl`, `ProbeIpUrl`, `PollSeconds`, `InstalledAt`, `TaskName`. No secrets. |
 | `credentials.dat` | Credential vault: base64 of a DPAPI-encrypted JSON object `{Username, Password}`, current user only. |
 | `state.json` | Last result: `LastStatus`, `LastSsid`, `LearnedPortalUrl`, `LastErrorKey`, `LastErrorLoggedAt`, `LastSignedInAt`, `UpdatedAt`. Safe to delete; recreated on the next run. No secrets. |
 | `logs\nitc-wifi.log` | Log: `yyyy-MM-dd HH:mm:ss [LEVEL] message` with `INFO`, `WARN`, `ERROR`. Rotates to `nitc-wifi.log.old` above 512 KB. Never contains passwords. |
@@ -121,14 +121,14 @@ There is no `Run-Now.cmd` in the repo; it exists only in the installed folder.
 ### Changing credentials or settings
 
 - Rerun the installer (`windows\install.cmd`, or from PowerShell: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\NitcWifi\Install-NitcWifi.ps1"`). When it asks `Keep existing saved credentials? [Y/n]`, answer `n`, then enter the new username and password.
-- Rerunning keeps previously saved settings for any option you do not pass (`Ssid`, `PortalUrl`, `PollMinutes`, probe URLs and `ProfileName`), refreshes the Wi-Fi profile, app files, config, wrappers, and task registration, and starts the task again. Existing state and logs are kept.
+- Rerunning keeps previously saved settings for any option you do not pass (`Ssid`, `PortalUrl`, `PollSeconds`, probe URLs and `ProfileName`), refreshes the Wi-Fi profile, app files, config, wrappers, and task registration, and starts the task again. Existing state and logs are kept. An older `PollMinutes: 2` config is migrated to `PollSeconds: 30`; other saved minute values are converted to seconds, and a legacy `NitcWifi-MBH2_WiFi` profile name is migrated to `MBH2_WiFi`.
 - If the saved configuration contains legacy elevated settings from an earlier version, rerunning the installer removes them, rewrites the configuration for the current user, and registers the task with a limited (non-elevated) token; it prints a note when it does this.
 - If you changed your Windows account/password or switched to another Windows user, the old DPAPI file cannot be decrypted; rerun the installer and re-enter the credentials.
 
 ### Uninstall
 
 1. Run `%LOCALAPPDATA%\NitcWifi\Uninstall-NitcWifi.cmd` (or `uninstall.cmd` from the `windows` folder, or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Uninstall-NitcWifi.ps1`).
-2. It stops and removes the Scheduled Task `NitcWifi-AutoLogin`, deletes only the exact Wi-Fi profile recorded in `config.json` (`ProfileName`; older configs fall back to the SSID) after confirming it exists, and removes `%LOCALAPPDATA%\NitcWifi`. If no saved configuration exists, it does not delete any Wi-Fi profile. If the task cannot be verified as removed, it leaves the profile and files in place so you can fix the access problem and rerun.
+2. It stops and removes the Scheduled Task `NitcWifi-AutoLogin`, deletes only the exact Wi-Fi profile recorded in `config.json` (`ProfileName`; older configs fall back to the SSID) after confirming it exists, but leaves a pre-existing profile the app only reused untouched (`ProfileManagedByApp: false`), and removes `%LOCALAPPDATA%\NitcWifi`. If no saved configuration exists, it does not delete any Wi-Fi profile. If the task cannot be verified as removed, it leaves the profile and files in place so you can fix the access problem and rerun.
 3. When launched from the installed `Uninstall-NitcWifi.cmd`, the wrapper deletes itself after the final keypress, so the folder is gone.
 4. No administrator rights are normally needed. If a piece cannot be removed, the uninstaller prints a warning and exits with code 1; delete `%LOCALAPPDATA%\NitcWifi` manually if files remain. If an older elevated task cannot be removed without administrator rights, the uninstaller reports that; rerun it from an elevated prompt.
 5. Pre-existing Wi-Fi profiles with the SSID name, other saved Wi-Fi networks, and other Windows users' installs are untouched.
@@ -136,7 +136,7 @@ There is no `Run-Now.cmd` in the repo; it exists only in the installed folder.
 ## How it decides to log in
 
 ```text
-Trigger: logon / network-connected event / every PollMinutes (default 2) / Run-Now.cmd
+Trigger: logon / network-connected event / every PollSeconds (default 30) / Run-Now.cmd
   -> acquire single-instance mutex (if busy, exit quietly)
   -> read config.json, decrypt credentials.dat (DPAPI, current user)
   -> no Wi-Fi adapter? -> log WARN (rate-limited), exit 0
@@ -198,7 +198,7 @@ Both suites should finish with 0 failures; the DPAPI and task-XML unit checks re
 ### It never connects to MBH2_WiFi
 
 - Check that Wi-Fi is on and the adapter is enabled. `Show-Status.cmd` shows the adapter it found and the current SSID.
-- Check the profile exists: `netsh wlan show profiles` should list `MBH2_WiFi`, or `NitcWifi-MBH2_WiFi` when an all-user profile named `MBH2_WiFi` already existed. `Show-Status.cmd` shows the configured SSID and any distinct Wi-Fi profile name. The installer adds the profile per user; if adding it failed, the installer prints the `netsh` error.
+- Check the profile exists: `netsh wlan show profiles` should list `MBH2_WiFi`. `Show-Status.cmd` shows the configured SSID and any distinct Wi-Fi profile name. The installer adds the profile per user (or reuses an existing profile named `MBH2_WiFi` for the same SSID); if adding it failed, the installer prints the `netsh` error.
 - This app relies on Windows auto-connect and never switches Wi-Fi networks itself. If Windows stays on another saved network (phone hotspot, home Wi-Fi), disconnect that network or set `MBH2_WiFi` to connect automatically.
 - Connect manually once from the Windows Wi-Fi menu to confirm the adapter and signal are fine, then run `Run-Now.cmd`.
 - If you installed before a newer release, rerun `install.cmd` so the saved profile and task are refreshed.
