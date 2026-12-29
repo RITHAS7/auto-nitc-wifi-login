@@ -1,4 +1,4 @@
-"""Portal integration tests against tests/mock_portal.py."""
+"""Portal integration tests against linux/tests/mock_portal.py."""
 
 import sys
 import threading
@@ -9,8 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 LINUX_DIR = Path(__file__).resolve().parents[1]
-REPO_DIR = LINUX_DIR.parent
-for _p in (str(LINUX_DIR), str(REPO_DIR / "tests")):
+for _p in (str(LINUX_DIR), str(LINUX_DIR / "tests")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 

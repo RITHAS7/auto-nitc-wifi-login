@@ -4,9 +4,11 @@ Native Linux version of NITC WiFi Auto Login. It checks whether the configured
 campus Wi-Fi network (`MBH2_WiFi` by default) is connected and online, and signs
 in through the NITC captive portal when needed.
 
-This is the Linux companion to the Windows version in the repository root. The
-root `README.md` documents the Windows version only. Everything for Linux lives
-in this `linux/` directory.
+This is the Linux companion to the Windows version in
+[`../windows/`](../windows/README.md). The repository root
+[`README.md`](../README.md) gives a unified overview of both platforms; this
+file documents Linux setup, modes and behavior. Everything for Linux lives in
+this `linux/` directory.
 
 > **Status:** the Python app, portal logic, installers, systemd units and hooks
 > are covered by unit tests and a local mock captive portal. Real Wi-Fi
@@ -186,8 +188,8 @@ warning, continues removing the rest of the installation, and exits with status
 
 ## Testing
 
-The tests use only the Python standard library and the mock portal in
-`../tests/mock_portal.py`; they do not touch real Wi-Fi or system services.
+The tests use only the Python standard library and the local mock portal in
+`tests/mock_portal.py`; they do not touch real Wi-Fi or system services.
 
 ```bash
 cd linux
@@ -197,6 +199,9 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. python3 -m unittest discover -s tests -v
 Unit tests cover portal parsing/login scenarios, config/state/log/redaction,
 backends with fake commands, credentials with injected runners, runner flow,
 installer/uninstaller in temporary root directories, and CLI helpers.
+`tests/mock_portal.py` is a standalone copy of the mock portal used by the
+Windows integration tests so the Linux tests do not depend on the Windows
+folder.
 
 ## Known limitations / not yet verified on real hardware
 
